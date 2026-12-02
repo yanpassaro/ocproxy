@@ -355,7 +355,6 @@ func patterns() ([]rule, error) {
 		{kind: "dsn", expr: `(?i)\b(?:server|data source)\s*=\s*[^;\n]{1,120}(?:;[^;\n]{1,120})*?;\s*(?:password|pwd)\s*=\s*[^;\n]{0,120}`},
 		{kind: "cred", expr: `(?i)\b(?:password|pwd)\s*=\s*[^;"'\s]{3,}`},
 		{kind: "address", expr: `\b(?i:rua|r\.|av\.|avenida|travessa|alameda|estrada|rodovia|pra[çc]a|p[çc]a\.|beco|largo|viela|condom[íi]nio|conjunto|residencial|loteamento|ch[áa]cara|s[íi]tio|fazenda)\s+[A-Za-z0-9á-úÁ-Ú.\-']+(?:\s+[A-Za-z0-9á-úÁ-Ú.\-']+){0,4}(?:[,\s]+\d{1,6}(?:[-\s/]\d{1,5})?)?`, check: address},
-		{kind: "name", expr: `\b(?i:(?:nome|cliente|paciente|associado|respons[áa]vel|s[óo]cio|titular)\s*[:=]\s*)[A-ZÀ-Ú][a-zà-ú]+(?:\s+(?:d[aeo]s?\s+)?[A-ZÀ-Ú][a-zà-ú]+){1,4}`},
 	}
 
 	rules := make([]rule, 0, len(specs))
@@ -897,6 +896,13 @@ func forward(z *ocproxy) http.HandlerFunc {
 		if err != nil {
 			fail(w, r, 413, fmt.Sprintf("Corpo excede o limite de %d bytes", z.max), err.Error())
 			return
+		}
+
+		if len(raw) != 0 {
+			if !json.Valid(raw) {
+				fail(w, r, ERROR_STATUS, "Corpo inválido", "o corpo da requisição não é JSON válido")
+				return
+			}
 		}
 
 		p := body(raw)

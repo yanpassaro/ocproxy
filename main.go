@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ const (
 	PII_MASK       = "«%s:%s»"
 	PII_BYTES      = 6
 	SECRET_BYTES   = 32
+	MASK_TAIL      = 40
 	PII_FIELD      = "prompt_cache_key"
 	STREAM_TYPE    = "text/event-stream"
 	JSON_TYPE      = "application/json"
@@ -127,6 +129,8 @@ type rewriter struct {
 	inner io.ReadCloser
 	vault *vault
 	args  map[int]*strings.Builder
+	text  strings.Builder
+	repl  *strings.Replacer
 	carry []byte
 	out   []byte
 	in    []byte
@@ -334,14 +338,24 @@ func patterns() ([]rule, error) {
 		{kind: "aws", expr: `\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b`},
 		{kind: "github", expr: `\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})`},
 		{kind: "gitlab", expr: `\bgl(?:pat|rt|dt|cbt|ptt|soat|imt|ffct|oas|agent)-[A-Za-z0-9_.\-]{20,}`},
-		{kind: "cpf", expr: `\b\d{3}[.\s-]?\d{3}[.\s-]?\d{3}[\s-]?\d{2}\b`, check: cpf},
+		{kind: "cpf", expr: `\b\d{3}[.\s-]?\d{3}[.\s-]?\d{3}[.\s-]?\d{2}\b`, check: cpf},
 		{kind: "cpf", expr: `\b\d{11}\b`, check: cpf},
 		{kind: "cnpj", expr: `\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b`, check: cnpj},
 		{kind: "cnpj", expr: `\b\d{14}\b`, check: cnpj},
+		{kind: "pis", expr: `\b\d{3}\.?\d{5}\.?\d{2}-?\d\b`, check: pis},
+		{kind: "pis", expr: `\b\d{11}\b`, check: pis},
+		{kind: "cep", expr: `(?i)\bcep\b[\s:=\-]*\d{5}-?\d{3}\b`, check: cep},
+		{kind: "cep", expr: `\b\d{5}-\d{3}\b`, check: cep},
 		{kind: "email", expr: `[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`},
 		{kind: "card", expr: `\b\d{13,19}\b`, check: luhn},
 		{kind: "card", expr: `\b\d{4}(?:[ -]\d{4}){2,4}\b`, check: luhn},
 		{kind: "phone", expr: `(?:\+55[\s-]?(?:\d{2}[\s-]?)?9?\d{4}[\s-]?\d{4}|\(\d{2,3}\)[\s-]?9?\d{4}[\s-]?\d{4})`},
+		{kind: "phone", expr: `\b\(?\d{2}\)?[\s.-]?9?[\s.-]?\d{4}[\s.-]?\d{4}\b`, check: phone},
+		{kind: "url", expr: `(?i)\b(?:https?|ftp|sftp)://[^\s:@/]+:[^\s@/]+@[^\s"'<>\\)]+`},
+		{kind: "dsn", expr: `(?i)\b(?:server|data source)\s*=\s*[^;\n]{1,120}(?:;[^;\n]{1,120})*?;\s*(?:password|pwd)\s*=\s*[^;\n]{0,120}`},
+		{kind: "cred", expr: `(?i)\b(?:password|pwd)\s*=\s*[^;"'\s]{3,}`},
+		{kind: "address", expr: `\b(?i:rua|r\.|av\.|avenida|travessa|alameda|estrada|rodovia|pra[çc]a|p[çc]a\.|beco|largo|viela|condom[íi]nio|conjunto|residencial|loteamento|ch[áa]cara|s[íi]tio|fazenda)\s+[A-Za-z0-9á-úÁ-Ú.\-']+(?:\s+[A-Za-z0-9á-úÁ-Ú.\-']+){0,4}(?:[,\s]+\d{1,6}(?:[-\s/]\d{1,5})?)?`, check: address},
+		{kind: "name", expr: `\b(?i:(?:nome|cliente|paciente|associado|respons[áa]vel|s[óo]cio|titular)\s*[:=]\s*)[A-ZÀ-Ú][a-zà-ú]+(?:\s+(?:d[aeo]s?\s+)?[A-ZÀ-Ú][a-zà-ú]+){1,4}`},
 	}
 
 	rules := make([]rule, 0, len(specs))
@@ -414,22 +428,85 @@ func scrub(value any, rules []rule, secret []byte, v *vault) any {
 }
 
 func shield(text string, rules []rule, secret []byte, v *vault) string {
+	spans := gather(text, rules)
+
+	if len(spans) == 0 {
+		return text
+	}
+
+	b := strings.Builder{}
+	last := 0
+
+	for _, s := range spans {
+		b.WriteString(text[last:s.start])
+
+		value := text[s.start:s.end]
+		mask := stamp(s.kind, value, secret)
+		v.keep(mask, value)
+
+		b.WriteString(mask)
+		last = s.end
+	}
+
+	b.WriteString(text[last:])
+
+	return b.String()
+}
+
+type span struct {
+	start int
+	end   int
+	kind  string
+}
+
+func gather(text string, rules []rule) []span {
+	out := []span{}
+
 	for _, r := range rules {
-		text = r.expr.ReplaceAllStringFunc(text, func(match string) string {
+		for _, idx := range r.expr.FindAllStringIndex(text, -1) {
+			value := text[idx[0]:idx[1]]
+
 			if r.check != nil {
-				if !r.check(match) {
-					return match
+				if !r.check(value) {
+					continue
 				}
 			}
 
-			mask := stamp(r.kind, match, secret)
-			v.keep(mask, match)
-
-			return mask
-		})
+			out = append(out, span{start: idx[0], end: idx[1], kind: r.kind})
+		}
 	}
 
-	return text
+	slices.SortFunc(out, order)
+
+	return resolve(out)
+}
+
+func order(a, b span) int {
+	if a.start != b.start {
+		return cmp.Compare(a.start, b.start)
+	}
+
+	if a.end != b.end {
+		return cmp.Compare(b.end, a.end)
+	}
+
+	return cmp.Compare(a.kind, b.kind)
+}
+
+func resolve(spans []span) []span {
+	out := []span{}
+	end := 0
+
+	for _, s := range spans {
+		if s.start < end {
+			continue
+		}
+
+		out = append(out, s)
+		end = s.end
+	}
+
+	return out
 }
 
 func stamp(kind string, value string, secret []byte) string {
@@ -437,6 +514,153 @@ func stamp(kind string, value string, secret []byte) string {
 	mac.Write([]byte(fmt.Sprintf("%s:%s", kind, value)))
 
 	return fmt.Sprintf(PII_MASK, kind, hex.EncodeToString(mac.Sum(nil)[:PII_BYTES]))
+}
+
+func address(value string) bool {
+	fields := strings.Fields(value)
+
+	if len(fields) < 2 {
+		return false
+	}
+
+	for _, token := range fields[1:] {
+		if capital(token) {
+			return true
+		}
+
+		if hasDigit(token) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func capital(token string) bool {
+	for _, c := range token {
+		if c >= 'A' {
+			if c <= 'Z' {
+				return true
+			}
+		}
+
+		if c >= 'À' {
+			if c <= 'Þ' {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func hasDigit(token string) bool {
+	for _, c := range token {
+		if c >= '0' {
+			if c <= '9' {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func pis(value string) bool {
+	raw := digits(value)
+
+	if len(raw) != 11 {
+		return false
+	}
+
+	weights := []int{3, 2, 9, 8, 7, 6, 5, 4, 3, 2}
+	sum := 0
+
+	for i, w := range weights {
+		sum += int(raw[i]-'0') * w
+	}
+
+	digit := 11 - sum%11
+
+	if digit >= 10 {
+		digit = 0
+	}
+
+	return digit == int(raw[10]-'0')
+}
+
+func cep(value string) bool {
+	raw := digits(value)
+
+	if len(raw) != 8 {
+		return false
+	}
+
+	if raw[0] != '0' {
+		return true
+	}
+
+	return raw[1] != '0'
+}
+
+func phone(value string) bool {
+	raw := digits(value)
+
+	if len(raw) == 12 {
+		if !strings.HasPrefix(raw, "55") {
+			return false
+		}
+
+		raw = raw[2:]
+	}
+
+	if len(raw) == 13 {
+		if !strings.HasPrefix(raw, "55") {
+			return false
+		}
+
+		raw = raw[2:]
+	}
+
+	if len(raw) == 10 {
+		return landline(raw)
+	}
+
+	if len(raw) == 11 {
+		return mobile(raw)
+	}
+
+	return false
+}
+
+func mobile(raw string) bool {
+	if !area(raw) {
+		return false
+	}
+
+	return raw[2] == '9'
+}
+
+func landline(raw string) bool {
+	if !area(raw) {
+		return false
+	}
+
+	if raw[2] < '2' {
+		return false
+	}
+
+	return raw[2] <= '5'
+}
+
+func area(raw string) bool {
+	value := int(raw[0]-'0')*10 + int(raw[1]-'0')
+
+	if value < 11 {
+		return false
+	}
+
+	return value%10 != 0
 }
 
 func digits(raw string) string {
@@ -762,7 +986,7 @@ func unwrap(res *http.Response, z *ocproxy) io.ReadCloser {
 	kind := res.Header.Get("Content-Type")
 
 	if strings.Contains(kind, STREAM_TYPE) {
-		return &rewriter{inner: res.Body, vault: z.vault, args: map[int]*strings.Builder{}, in: make([]byte, CHUNK_SIZE)}
+		return &rewriter{inner: res.Body, vault: z.vault, repl: z.vault.replacer(), args: map[int]*strings.Builder{}, in: make([]byte, CHUNK_SIZE)}
 	}
 
 	if !strings.Contains(kind, JSON_TYPE) {
@@ -783,7 +1007,7 @@ func restore(raw []byte, v *vault) []byte {
 		return raw
 	}
 
-	unmask(value, v)
+	value = v.tree(value)
 
 	out, err := encode(value)
 	if err != nil {
@@ -804,58 +1028,6 @@ func decode(raw []byte) (any, error) {
 	}
 
 	return value, nil
-}
-
-func unmask(value any, v *vault) {
-	switch item := value.(type) {
-	case map[string]any:
-		if list, ok := item["tool_calls"]; ok {
-			calls(list, v)
-		}
-
-		if call, ok := item["function_call"]; ok {
-			args(call, v)
-		}
-
-		for _, inner := range item {
-			unmask(inner, v)
-		}
-	case []any:
-		for _, inner := range item {
-			unmask(inner, v)
-		}
-	}
-}
-
-func calls(value any, v *vault) {
-	list, ok := value.([]any)
-	if !ok {
-		return
-	}
-
-	for _, entry := range list {
-		args(entry, v)
-	}
-}
-
-func args(value any, v *vault) {
-	item, ok := value.(map[string]any)
-	if !ok {
-		return
-	}
-
-	target := item
-
-	if fn, ok := item["function"].(map[string]any); ok {
-		target = fn
-	}
-
-	text, ok := target["arguments"].(string)
-	if !ok {
-		return
-	}
-
-	target["arguments"] = v.open(text)
 }
 
 func quote(text string) string {
@@ -894,12 +1066,12 @@ func (v *vault) keep(mask string, value string) {
 	v.items[mask] = value
 }
 
-func (v *vault) open(text string) string {
+func (v *vault) replacer() *strings.Replacer {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
 	if len(v.items) == 0 {
-		return text
+		return nil
 	}
 
 	pairs := make([]string, 0, len(v.items)*2)
@@ -908,7 +1080,38 @@ func (v *vault) open(text string) string {
 		pairs = append(pairs, mask, value)
 	}
 
-	return strings.NewReplacer(pairs...).Replace(text)
+	return strings.NewReplacer(pairs...)
+}
+
+func (v *vault) tree(value any) any {
+	repl := v.replacer()
+
+	if repl == nil {
+		return value
+	}
+
+	return replace(value, repl)
+}
+
+func replace(value any, repl *strings.Replacer) any {
+	switch item := value.(type) {
+	case map[string]any:
+		for name, inner := range item {
+			item[name] = replace(inner, repl)
+		}
+
+		return item
+	case []any:
+		for i, inner := range item {
+			item[i] = replace(inner, repl)
+		}
+
+		return item
+	case string:
+		return repl.Replace(item)
+	}
+
+	return value
 }
 
 func (w *rewriter) Read(p []byte) (int, error) {
@@ -1008,6 +1211,11 @@ func (w *rewriter) patch(payload string, raw string) {
 			continue
 		}
 
+		content, ok := delta["content"].(string)
+		if ok {
+			delta["content"] = w.open(content)
+		}
+
 		items, ok := delta["tool_calls"].([]any)
 		if !ok {
 			continue
@@ -1067,7 +1275,61 @@ func (w *rewriter) keep(index any, text string) {
 	builder.WriteString(text)
 }
 
+func (w *rewriter) replace(value string) string {
+	if w.repl == nil {
+		return value
+	}
+
+	return w.repl.Replace(value)
+}
+
+func (w *rewriter) open(value string) string {
+	w.text.WriteString(value)
+
+	buffer := w.text.String()
+	cut := hold(buffer)
+
+	out := buffer[:cut]
+	w.text.Reset()
+
+	if cut < len(buffer) {
+		w.text.WriteString(buffer[cut:])
+	}
+
+	return w.replace(out)
+}
+
+func hold(text string) int {
+	i := strings.LastIndex(text, "«")
+
+	if i < 0 {
+		return len(text)
+	}
+
+	tail := text[i:]
+
+	if len(tail) > MASK_TAIL {
+		return len(text)
+	}
+
+	if strings.Contains(tail, "»") {
+		return len(text)
+	}
+
+	return i
+}
+
 func (w *rewriter) flush() {
+	if w.text.Len() != 0 {
+		value := w.replace(w.text.String())
+		w.text.Reset()
+
+		if value != "" {
+			chunk := fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%s},"finish_reason":null}]}`, quote(value))
+			w.write(fmt.Sprintf("%s %s", DATA_MARKER, chunk))
+		}
+	}
+
 	if len(w.args) == 0 {
 		return
 	}
@@ -1081,7 +1343,7 @@ func (w *rewriter) flush() {
 	sort.Ints(slots)
 
 	for _, slot := range slots {
-		text := w.vault.open(w.args[slot].String())
+		text := w.replace(w.args[slot].String())
 		chunk := fmt.Sprintf(`{"choices":[{"index":%d,"delta":{"tool_calls":[{"index":%d,"function":{"arguments":%s}}]},"finish_reason":null}]}`, slot, slot, quote(text))
 
 		w.write(fmt.Sprintf("%s %s", DATA_MARKER, chunk))

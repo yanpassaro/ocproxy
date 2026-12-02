@@ -450,18 +450,18 @@ func scrubField(name string, value any, rules []rule, secret []byte, v *vault) a
 }
 
 func field(value string) (string, bool) {
-	switch fold(value) {
-	case "nome", "name", "cliente", "paciente", "associado", "titular",
-		"responsavel", "mae", "pai", "nomecompleto", "nomesocial",
-		"nomecliente", "nomepaciente", "nomeassociado", "nometitular",
-		"nomeresponsavel", "nomemae", "nomepai", "fullname", "firstname",
-		"lastname", "clientname", "personname", "contato":
-		return "name", true
-	case "endereco", "logradouro", "address", "bairro", "complemento":
-		return "address", true
-	case "razaosocial", "company", "empresa":
-		return "company", true
-	}
+	// switch fold(value) {
+	// case "nome", "name", "cliente", "paciente", "associado", "titular",
+	// 	"responsavel", "mae", "pai", "nomecompleto", "nomesocial",
+	// 	"nomecliente", "nomepaciente", "nomeassociado", "nometitular",
+	// 	"nomeresponsavel", "nomemae", "nomepai", "fullname", "firstname",
+	// 	"lastname", "clientname", "personname", "contato":
+	// 	return "name", true
+	// case "endereco", "logradouro", "address", "bairro", "complemento":
+	// 	return "address", true
+	// case "razaosocial", "company", "empresa":
+	// 	return "company", true
+	// }
 
 	return "", false
 }

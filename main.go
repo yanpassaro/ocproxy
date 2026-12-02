@@ -409,7 +409,7 @@ func scrub(value any, rules []rule, secret []byte, v *vault) any {
 				continue
 			}
 
-			item[name] = scrubField(name, inner, rules, secret, v)
+			item[name] = scrub(inner, rules, secret, v)
 		}
 
 		return item
@@ -424,83 +424,6 @@ func scrub(value any, rules []rule, secret []byte, v *vault) any {
 	}
 
 	return value
-}
-
-func scrubField(name string, value any, rules []rule, secret []byte, v *vault) any {
-	text, ok := value.(string)
-
-	if !ok {
-		return scrub(value, rules, secret, v)
-	}
-
-	kind, ok := field(name)
-
-	if !ok {
-		return scrub(value, rules, secret, v)
-	}
-
-	if text == "" {
-		return text
-	}
-
-	mask := stamp(kind, text, secret)
-	v.keep(mask, text)
-
-	return mask
-}
-
-func field(value string) (string, bool) {
-	// switch fold(value) {
-	// case "nome", "name", "cliente", "paciente", "associado", "titular",
-	// 	"responsavel", "mae", "pai", "nomecompleto", "nomesocial",
-	// 	"nomecliente", "nomepaciente", "nomeassociado", "nometitular",
-	// 	"nomeresponsavel", "nomemae", "nomepai", "fullname", "firstname",
-	// 	"lastname", "clientname", "personname", "contato":
-	// 	return "name", true
-	// case "endereco", "logradouro", "address", "bairro", "complemento":
-	// 	return "address", true
-	// case "razaosocial", "company", "empresa":
-	// 	return "company", true
-	// }
-
-	return "", false
-}
-
-func fold(value string) string {
-	b := strings.Builder{}
-
-	for _, c := range strings.ToLower(value) {
-		switch c {
-		case 'á', 'à', 'â', 'ã', 'ä':
-			b.WriteRune('a')
-		case 'é', 'è', 'ê', 'ë':
-			b.WriteRune('e')
-		case 'í', 'ì', 'î', 'ï':
-			b.WriteRune('i')
-		case 'ó', 'ò', 'ô', 'õ', 'ö':
-			b.WriteRune('o')
-		case 'ú', 'ù', 'û', 'ü':
-			b.WriteRune('u')
-		case 'ç':
-			b.WriteRune('c')
-		case '4', '@':
-			b.WriteRune('a')
-		case '3':
-			b.WriteRune('e')
-		case '0':
-			b.WriteRune('o')
-		case '5', '$':
-			b.WriteRune('s')
-		default:
-			if c >= 'a' {
-				if c <= 'z' {
-					b.WriteRune(c)
-				}
-			}
-		}
-	}
-
-	return b.String()
 }
 
 func shield(text string, rules []rule, secret []byte, v *vault) string {

@@ -334,7 +334,7 @@ func patterns() ([]rule, error) {
 		{kind: "aws", expr: `\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b`},
 		{kind: "github", expr: `\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})`},
 		{kind: "gitlab", expr: `\bgl(?:pat|rt|dt|cbt|ptt|soat|imt|ffct|oas|agent)-[A-Za-z0-9_.\-]{20,}`},
-		{kind: "cpf", expr: `\b\d{3}\.\d{3}\.\d{3}-\d{2}\b`, check: cpf},
+		{kind: "cpf", expr: `\b\d{3}[.\s-]?\d{3}[.\s-]?\d{3}[\s-]?\d{2}\b`, check: cpf},
 		{kind: "cpf", expr: `\b\d{11}\b`, check: cpf},
 		{kind: "cnpj", expr: `\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b`, check: cnpj},
 		{kind: "cnpj", expr: `\b\d{14}\b`, check: cnpj},

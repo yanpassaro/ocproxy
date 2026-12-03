@@ -70,6 +70,8 @@ const (
 	OCR_BIN         = "tesseract"
 	OCR_LANG        = "por"
 	OCR_MODE        = "3"
+	OCR_FALLBACK    = "11"
+	OCR_SCALE       = 2
 	OCR_TIMEOUT     = 20 * time.Second
 	OCR_SCORE       = 60.0
 	TSV_CELLS       = 12
@@ -485,6 +487,15 @@ func scrub(value any, rules []rule, secret []byte, v *vault, enabled bool, c *ca
 		for i, inner := range item {
 			next, err := scrub(inner, rules, secret, v, enabled, c)
 			if err != nil {
+				denied := &refusal{}
+				if errors.As(err, &denied) {
+					if imagePart(inner) {
+						log.Printf("WARN: imagem omitida: %s", denied.reason)
+						item[i] = note(denied.reason)
+						continue
+					}
+				}
+
 				return nil, err
 			}
 
@@ -600,6 +611,28 @@ func stamp(kind string, value string, secret []byte) string {
 	return fmt.Sprintf(PII_MASK, kind, hex.EncodeToString(mac.Sum(nil)[:PII_BYTES]))
 }
 
+func imagePart(value any) bool {
+	item, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+
+	kind, ok := item["type"].(string)
+	if !ok {
+		return false
+	}
+
+	if kind == "image_url" {
+		return true
+	}
+
+	return kind == "image"
+}
+
+func note(reason string) map[string]any {
+	return map[string]any{"type": "text", "text": fmt.Sprintf("«imagem omitida: %s»", reason)}
+}
+
 type cache struct {
 	mu    sync.Mutex
 	items map[string]string
@@ -713,9 +746,18 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 		return nil, err
 	}
 
-	lines, err := recognize(raw)
+	lines, err := recognize(raw, OCR_MODE, 1)
 	if err != nil {
 		return nil, err
+	}
+
+	if trust(lines, pic.Bounds()) != nil {
+		alt, altErr := retry(pic)
+		if altErr == nil {
+			if trust(alt, pic.Bounds()) == nil {
+				lines = alt
+			}
+		}
 	}
 
 	if err := trust(lines, pic.Bounds()); err != nil {
@@ -723,6 +765,39 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 	}
 
 	return paint(pic, marks(lines, rules))
+}
+
+func retry(pic image.Image) ([]line, error) {
+	raw, err := magnify(pic, OCR_SCALE)
+	if err != nil {
+		return nil, err
+	}
+
+	return recognize(raw, OCR_FALLBACK, OCR_SCALE)
+}
+
+func magnify(pic image.Image, factor int) ([]byte, error) {
+	bound := pic.Bounds()
+	source := image.NewRGBA(bound)
+	draw.Draw(source, bound, pic, bound.Min, draw.Src)
+
+	width := bound.Dx() * factor
+	height := bound.Dy() * factor
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			canvas.SetRGBA(x, y, source.RGBAAt(bound.Min.X+x/factor, bound.Min.Y+y/factor))
+		}
+	}
+
+	buf := &bytes.Buffer{}
+
+	if err := png.Encode(buf, canvas); err != nil {
+		return nil, fmt.Errorf("imagem png: %w", err)
+	}
+
+	return buf.Bytes(), nil
 }
 
 func picture(raw []byte) (image.Image, error) {
@@ -734,11 +809,11 @@ func picture(raw []byte) (image.Image, error) {
 	return pic, nil
 }
 
-func recognize(raw []byte) ([]line, error) {
+func recognize(raw []byte, mode string, scale int) ([]line, error) {
 	ctx, stop := context.WithTimeout(context.Background(), OCR_TIMEOUT)
 	defer stop()
 
-	cmd := exec.CommandContext(ctx, OCR_BIN, "stdin", "stdout", "-l", OCR_LANG, "--psm", OCR_MODE, "tsv")
+	cmd := exec.CommandContext(ctx, OCR_BIN, "stdin", "stdout", "-l", OCR_LANG, "--psm", mode, "tsv")
 	cmd.Stdin = bytes.NewReader(raw)
 
 	out, err := cmd.Output()
@@ -746,7 +821,23 @@ func recognize(raw []byte) ([]line, error) {
 		return nil, fmt.Errorf("ocr: %w", err)
 	}
 
-	return parse(out)
+	lines, err := parse(out)
+	if err != nil {
+		return nil, err
+	}
+
+	if scale == 1 {
+		return lines, nil
+	}
+
+	for i := range lines {
+		for j := range lines[i].words {
+			w := &lines[i].words[j]
+			w.frame = image.Rect(w.frame.Min.X/scale, w.frame.Min.Y/scale, w.frame.Max.X/scale, w.frame.Max.Y/scale)
+		}
+	}
+
+	return lines, nil
 }
 
 func parse(tsv []byte) ([]line, error) {

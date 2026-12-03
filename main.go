@@ -7,10 +7,18 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"log"
 	"net"
@@ -18,6 +26,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"sort"
@@ -54,6 +63,22 @@ const (
 )
 
 const (
+	IMAGE_PREFIX    = "data:image/"
+	IMAGE_MIN_BYTES = 1024
+	PNG_PREFIX      = "data:image/png;base64,"
+	PNG_TYPE        = "image/png"
+	OCR_BIN         = "tesseract"
+	OCR_LANG        = "por"
+	OCR_MODE        = "3"
+	OCR_TIMEOUT     = 20 * time.Second
+	OCR_SCORE       = 60.0
+	OCR_WORDS       = 4
+	TSV_CELLS       = 12
+	BLOT_PAD        = 4
+	LABEL_SCORE     = 0.8
+)
+
+const (
 	UPSTREAM_TIMEOUT = 90 * time.Second
 	DIAL_TIMEOUT     = 10 * time.Second
 	TLS_TIMEOUT      = 10 * time.Second
@@ -71,6 +96,7 @@ type ocproxy struct {
 	vault  *vault
 	max    int64
 	wait   time.Duration
+	image  bool
 }
 
 type reader struct {
@@ -183,6 +209,7 @@ func new() (*ocproxy, error) {
 		vault:  &vault{items: map[string]string{}},
 		max:    integer("MAX_BODY_SIZE", 1<<26),
 		wait:   seconds("UPSTREAM_TIMEOUT", UPSTREAM_TIMEOUT),
+		image:  boolean("PII_IMAGE", true),
 	}
 
 	rules, err := patterns()
@@ -216,6 +243,10 @@ func new() (*ocproxy, error) {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			fail(w, r, 502, "Upstream falhou", err.Error())
 		},
+	}
+
+	if !z.image {
+		log.Printf("WARN: PII_IMAGE=false, imagens seguem sem inspeção")
 	}
 
 	return z, nil
@@ -271,6 +302,21 @@ func integer(name string, fallback int64) int64 {
 
 	log.Printf("WARN: %s invalida (%q), usando %d", name, raw, fallback)
 	return fallback
+}
+
+func boolean(name string, fallback bool) bool {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback
+	}
+
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		log.Printf("WARN: %s invalida (%q), usando %t", name, raw, fallback)
+		return fallback
+	}
+
+	return value
 }
 
 func body(raw []byte) prompt {
@@ -385,7 +431,12 @@ func redact(z *ocproxy, raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("pii: %w", err)
 	}
 
-	return encode(scrub(body, z.rules, z.secret, z.vault))
+	next, err := scrub(body, z.rules, z.secret, z.vault, z.image)
+	if err != nil {
+		return nil, err
+	}
+
+	return encode(next)
 }
 
 func encode(body any) ([]byte, error) {
@@ -401,36 +452,67 @@ func encode(body any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte(NEWLINE)), nil
 }
 
-func scrub(value any, rules []rule, secret []byte, v *vault) any {
+func scrub(value any, rules []rule, secret []byte, v *vault, enabled bool) (any, error) {
 	switch item := value.(type) {
 	case map[string]any:
+		handled, err := censoredBlock(item, rules, enabled)
+		if err != nil {
+			return nil, err
+		}
+
+		if handled {
+			return item, nil
+		}
+
 		for name, inner := range item {
 			if name == PII_FIELD {
 				continue
 			}
 
-			item[name] = scrub(inner, rules, secret, v)
+			next, err := scrub(inner, rules, secret, v, enabled)
+			if err != nil {
+				return nil, err
+			}
+
+			item[name] = next
 		}
 
-		return item
+		return item, nil
 	case []any:
 		for i, inner := range item {
-			item[i] = scrub(inner, rules, secret, v)
+			next, err := scrub(inner, rules, secret, v, enabled)
+			if err != nil {
+				return nil, err
+			}
+
+			item[i] = next
 		}
 
-		return item
+		return item, nil
 	case string:
-		return shield(item, rules, secret, v)
+		return shield(item, rules, secret, v, enabled)
 	}
 
-	return value
+	return value, nil
 }
 
-func shield(text string, rules []rule, secret []byte, v *vault) string {
+func shield(text string, rules []rule, secret []byte, v *vault, enabled bool) (string, error) {
+	if strings.HasPrefix(text, IMAGE_PREFIX) {
+		if !enabled {
+			return text, nil
+		}
+
+		if len(text) < IMAGE_MIN_BYTES {
+			return text, nil
+		}
+
+		return censored(text, rules)
+	}
+
 	spans := gather(text, rules)
 
 	if len(spans) == 0 {
-		return text
+		return text, nil
 	}
 
 	b := strings.Builder{}
@@ -449,7 +531,7 @@ func shield(text string, rules []rule, secret []byte, v *vault) string {
 
 	b.WriteString(text[last:])
 
-	return b.String()
+	return b.String(), nil
 }
 
 type span struct {
@@ -513,6 +595,464 @@ func stamp(kind string, value string, secret []byte) string {
 	mac.Write([]byte(fmt.Sprintf("%s:%s", kind, value)))
 
 	return fmt.Sprintf(PII_MASK, kind, hex.EncodeToString(mac.Sum(nil)[:PII_BYTES]))
+}
+
+type refusal struct {
+	reason string
+}
+
+func (r *refusal) Error() string {
+	return r.reason
+}
+
+type word struct {
+	text  string
+	frame image.Rectangle
+	score float64
+	start int
+	end   int
+}
+
+type line struct {
+	words []word
+	start int
+	end   int
+}
+
+func blob(text string) ([]byte, error) {
+	_, data, ok := strings.Cut(text, ",")
+	if !ok {
+		return nil, fmt.Errorf("imagem sem dados")
+	}
+
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return nil, fmt.Errorf("imagem base64: %w", err)
+	}
+
+	return raw, nil
+}
+
+func censored(text string, rules []rule) (string, error) {
+	raw, err := blob(text)
+	if err != nil {
+		return "", err
+	}
+
+	out, err := censor(raw, rules)
+	if err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf("%s%s", PNG_PREFIX, base64.StdEncoding.EncodeToString(out)), nil
+}
+
+func censor(raw []byte, rules []rule) ([]byte, error) {
+	pic, err := picture(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	lines, err := recognize(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := trust(lines); err != nil {
+		return nil, err
+	}
+
+	return paint(pic, marks(lines, rules))
+}
+
+func picture(raw []byte) (image.Image, error) {
+	pic, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("imagem ilegível: %w", err)
+	}
+
+	return pic, nil
+}
+
+func recognize(raw []byte) ([]line, error) {
+	ctx, stop := context.WithTimeout(context.Background(), OCR_TIMEOUT)
+	defer stop()
+
+	cmd := exec.CommandContext(ctx, OCR_BIN, "stdin", "stdout", "-l", OCR_LANG, "--psm", OCR_MODE, "tsv")
+	cmd.Stdin = bytes.NewReader(raw)
+
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("ocr: %w", err)
+	}
+
+	return parse(out)
+}
+
+func parse(tsv []byte) ([]line, error) {
+	rows := strings.Split(strings.TrimSuffix(string(tsv), NEWLINE), NEWLINE)
+	lines := []line{}
+	last := ""
+
+	for _, row := range rows[1:] {
+		cells := strings.Split(row, "\t")
+
+		if len(cells) < TSV_CELLS {
+			return nil, fmt.Errorf("ocr: linha tsv com %d campos", len(cells))
+		}
+
+		if cells[0] != "5" {
+			continue
+		}
+
+		value := strings.TrimSpace(cells[11])
+		if value == "" {
+			continue
+		}
+
+		score, err := strconv.ParseFloat(cells[10], 64)
+		if err != nil {
+			return nil, fmt.Errorf("ocr confiança: %w", err)
+		}
+
+		left, err := strconv.Atoi(cells[6])
+		if err != nil {
+			return nil, fmt.Errorf("ocr left: %w", err)
+		}
+
+		top, err := strconv.Atoi(cells[7])
+		if err != nil {
+			return nil, fmt.Errorf("ocr top: %w", err)
+		}
+
+		width, err := strconv.Atoi(cells[8])
+		if err != nil {
+			return nil, fmt.Errorf("ocr width: %w", err)
+		}
+
+		height, err := strconv.Atoi(cells[9])
+		if err != nil {
+			return nil, fmt.Errorf("ocr height: %w", err)
+		}
+
+		key := fmt.Sprintf("%s/%s/%s", cells[2], cells[3], cells[4])
+		if key != last {
+			lines = append(lines, line{})
+			last = key
+		}
+
+		index := len(lines) - 1
+		lines[index].words = append(lines[index].words, word{
+			text:  value,
+			frame: image.Rect(left, top, left+width, top+height),
+			score: score,
+		})
+	}
+
+	return lines, nil
+}
+
+func trust(lines []line) error {
+	count := 0
+	total := 0.0
+
+	for _, l := range lines {
+		for _, w := range l.words {
+			count += 1
+			total += w.score
+		}
+	}
+
+	if count < OCR_WORDS {
+		return &refusal{reason: "imagem sem texto reconhecível"}
+	}
+
+	mean := total / float64(count)
+
+	if mean < OCR_SCORE {
+		return &refusal{reason: fmt.Sprintf("texto da imagem ilegível (confiança %.0f%%)", mean)}
+	}
+
+	return nil
+}
+
+func joined(lines []line) string {
+	b := strings.Builder{}
+	at := 0
+
+	for i := range lines {
+		lines[i].start = at
+
+		for j := range lines[i].words {
+			w := &lines[i].words[j]
+
+			if j != 0 {
+				b.WriteString(" ")
+				at += 1
+			}
+
+			w.start = at
+			b.WriteString(w.text)
+			at += len(w.text)
+			w.end = at
+		}
+
+		lines[i].end = at
+		b.WriteString(NEWLINE)
+		at += 1
+	}
+
+	return b.String()
+}
+
+func cut(words []word) int {
+	known := terms()
+
+	for i, w := range words {
+		if label(w.text, known) {
+			return i + 1
+		}
+	}
+
+	return -1
+}
+
+func label(text string, known []string) bool {
+	value := plain(text)
+	if value == "" {
+		return false
+	}
+
+	for _, term := range known {
+		if similar(value, term) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func terms() []string {
+	return []string{"cpf", "cnpj", "rg", "pis", "cep", "nome", "email", "telefone", "celular", "fone", "cartao", "titular", "associado", "paciente", "cliente", "socio", "nascimento", "matricula", "endereco", "passaporte", "cnh", "agencia", "conta"}
+}
+
+func plain(text string) string {
+	b := strings.Builder{}
+
+	for _, r := range strings.ToLower(text) {
+		r = fold(r)
+
+		if r < 'a' {
+			continue
+		}
+
+		if r > 'z' {
+			continue
+		}
+
+		b.WriteRune(r)
+	}
+
+	return b.String()
+}
+
+func fold(r rune) rune {
+	switch r {
+	case '0':
+		return 'o'
+	case '1':
+		return 'l'
+	case '3':
+		return 'e'
+	case '5':
+		return 's'
+	case '8':
+		return 'b'
+	}
+
+	return r
+}
+
+func similar(a string, b string) bool {
+	longest := len(a)
+
+	if len(b) > longest {
+		longest = len(b)
+	}
+
+	if longest == 0 {
+		return false
+	}
+
+	score := 1 - float64(distance(a, b))/float64(longest)
+
+	return score >= LABEL_SCORE
+}
+
+func distance(a string, b string) int {
+	x := []rune(a)
+	y := []rune(b)
+	prev := make([]int, len(y)+1)
+	curr := make([]int, len(y)+1)
+
+	for i := range prev {
+		prev[i] = i
+	}
+
+	for i := 1; i <= len(x); i++ {
+		curr[0] = i
+
+		for j := 1; j <= len(y); j++ {
+			cost := 1
+			if x[i-1] == y[j-1] {
+				cost = 0
+			}
+
+			curr[j] = min(prev[j]+1, curr[j-1]+1, prev[j-1]+cost)
+		}
+
+		copy(prev, curr)
+	}
+
+	return prev[len(y)]
+}
+
+func marks(lines []line, rules []rule) []image.Rectangle {
+	text := joined(lines)
+	spans := gather(text, rules)
+	boxes := []image.Rectangle{}
+
+	for _, l := range lines {
+		hits := make([]bool, len(l.words))
+
+		for i, w := range l.words {
+			hits[i] = hit(w, spans)
+		}
+
+		start := cut(l.words)
+		if start >= 0 {
+			for i := start; i < len(l.words); i++ {
+				hits[i] = true
+			}
+		}
+
+		boxes = append(boxes, runs(l.words, hits)...)
+	}
+
+	return boxes
+}
+
+func hit(w word, spans []span) bool {
+	for _, s := range spans {
+		if w.end <= s.start {
+			continue
+		}
+
+		if w.start >= s.end {
+			continue
+		}
+
+		return true
+	}
+
+	return false
+}
+
+func runs(words []word, hits []bool) []image.Rectangle {
+	out := []image.Rectangle{}
+	box := image.Rectangle{}
+	open := false
+
+	for i, w := range words {
+		if hits[i] {
+			if !open {
+				box = w.frame
+				open = true
+				continue
+			}
+
+			box = box.Union(w.frame)
+			continue
+		}
+
+		if open {
+			out = append(out, box)
+			open = false
+		}
+	}
+
+	if open {
+		out = append(out, box)
+	}
+
+	return out
+}
+
+func paint(pic image.Image, boxes []image.Rectangle) ([]byte, error) {
+	bound := pic.Bounds()
+	canvas := image.NewRGBA(bound)
+	draw.Draw(canvas, bound, pic, bound.Min, draw.Src)
+
+	for _, box := range boxes {
+		draw.Draw(canvas, box.Inset(-BLOT_PAD), image.NewUniform(color.Black), image.Point{}, draw.Src)
+	}
+
+	buf := &bytes.Buffer{}
+
+	if err := png.Encode(buf, canvas); err != nil {
+		return nil, fmt.Errorf("imagem png: %w", err)
+	}
+
+	return buf.Bytes(), nil
+}
+
+func censoredBlock(item map[string]any, rules []rule, enabled bool) (bool, error) {
+	kind, ok := item["type"].(string)
+	if !ok {
+		return false, nil
+	}
+
+	if kind != "image" {
+		return false, nil
+	}
+
+	if !enabled {
+		return true, nil
+	}
+
+	src, ok := item["source"].(map[string]any)
+	if !ok {
+		return true, nil
+	}
+
+	flavor, ok := src["type"].(string)
+	if !ok {
+		return true, nil
+	}
+
+	if flavor != "base64" {
+		return true, nil
+	}
+
+	value, ok := src["data"].(string)
+	if !ok {
+		return true, nil
+	}
+
+	raw, err := base64.StdEncoding.DecodeString(value)
+	if err != nil {
+		return true, fmt.Errorf("imagem base64: %w", err)
+	}
+
+	out, err := censor(raw, rules)
+	if err != nil {
+		return true, err
+	}
+
+	src["data"] = base64.StdEncoding.EncodeToString(out)
+	src["media_type"] = PNG_TYPE
+
+	return true, nil
 }
 
 func address(value string) bool {
@@ -921,6 +1461,12 @@ func forward(z *ocproxy) http.HandlerFunc {
 
 		raw, err = redact(z, raw)
 		if err != nil {
+			blocked := &refusal{}
+			if errors.As(err, &blocked) {
+				fail(w, r, ERROR_STATUS, "Imagem bloqueada", blocked.Error())
+				return
+			}
+
 			fail(w, r, 500, "Erro interno", err.Error())
 			return
 		}

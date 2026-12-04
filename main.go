@@ -760,6 +760,17 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 		if !thin(lines) {
 			return render(paint(pic, marks(lines, rules)))
 		}
+
+		angle := orient(pic)
+
+		found, err := rescale(pic, angle, OCR_BLOCK)
+		if err == nil {
+			if size(found) >= size(lines)/2 {
+				return paintView(pic, angle, found, rules)
+			}
+		}
+
+		return render(paint(pic, marks(lines, rules)))
 	}
 
 	angle := orient(pic)
@@ -779,18 +790,7 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 			continue
 		}
 
-		view := pic
-		if angle != 0 {
-			view = rotate(pic, angle)
-		}
-
-		boxed := paint(view, marks(found, rules))
-
-		if angle != 0 {
-			boxed = rotate(boxed, -angle)
-		}
-
-		return render(boxed)
+		return paintView(pic, angle, found, rules)
 	}
 
 	if failure != nil {
@@ -802,6 +802,31 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 
 func modes() []string {
 	return []string{OCR_BLOCK, OCR_FALLBACK}
+}
+
+func paintView(pic image.Image, angle int, lines []line, rules []rule) ([]byte, error) {
+	view := pic
+	if angle != 0 {
+		view = rotate(pic, angle)
+	}
+
+	boxed := paint(view, marks(lines, rules))
+
+	if angle != 0 {
+		boxed = rotate(boxed, -angle)
+	}
+
+	return render(boxed)
+}
+
+func size(lines []line) int {
+	count := 0
+
+	for _, l := range lines {
+		count += len(l.words)
+	}
+
+	return count
 }
 
 func thin(lines []line) bool {

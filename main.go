@@ -728,17 +728,17 @@ func fields() []string {
 func clean(text string) (string, error) {
 	raw, err := blob(text)
 	if err != nil {
-		return text, nil
+		return "", err
 	}
 
 	pic, err := picture(raw)
 	if err != nil {
-		return text, nil
+		return "", err
 	}
 
 	out, err := render(pic)
 	if err != nil {
-		return text, nil
+		return "", err
 	}
 
 	return fmt.Sprintf("%s%s", PNG_PREFIX, base64.StdEncoding.EncodeToString(out)), nil
@@ -2078,10 +2078,6 @@ func censoredBlock(item map[string]any, rules []rule, enabled bool, c *cache) (b
 		return false, nil
 	}
 
-	if !enabled {
-		return true, nil
-	}
-
 	src, ok := item["source"].(map[string]any)
 	if !ok {
 		return true, nil
@@ -2101,20 +2097,35 @@ func censoredBlock(item map[string]any, rules []rule, enabled bool, c *cache) (b
 		return true, nil
 	}
 
-	link, err := censored(fmt.Sprintf("%s%s", PNG_PREFIX, value), rules, c)
+	uri := fmt.Sprintf("%s%s", PNG_PREFIX, value)
+
+	if !enabled {
+		link, err := clean(uri)
+		if err != nil {
+			return true, err
+		}
+
+		return true, attach(src, link)
+	}
+
+	link, err := censored(uri, rules, c)
 	if err != nil {
 		return true, err
 	}
 
+	return true, attach(src, link)
+}
+
+func attach(src map[string]any, link string) error {
 	_, data, ok := strings.Cut(link, ",")
 	if !ok {
-		return true, fmt.Errorf("imagem sem dados")
+		return fmt.Errorf("imagem sem dados")
 	}
 
 	src["data"] = data
 	src["media_type"] = PNG_TYPE
 
-	return true, nil
+	return nil
 }
 
 func address(value string) bool {

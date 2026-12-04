@@ -71,7 +71,10 @@ const (
 	OCR_LANG        = "por"
 	OCR_MODE        = "3"
 	OCR_FALLBACK    = "11"
+	OCR_BLOCK       = "6"
+	OCR_ORIENT      = "0"
 	OCR_SCALE       = 2
+	OCR_THIN        = 12
 	OCR_TIMEOUT     = 20 * time.Second
 	OCR_SCORE       = 60.0
 	TSV_CELLS       = 12
@@ -751,29 +754,123 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 		return nil, err
 	}
 
-	if trust(lines, pic.Bounds()) != nil {
-		alt, altErr := retry(pic)
-		if altErr == nil {
-			if trust(alt, pic.Bounds()) == nil {
-				lines = alt
-			}
+	failure := trust(lines, pic.Bounds())
+
+	if failure == nil {
+		if !thin(lines) {
+			return render(paint(pic, marks(lines, rules)))
 		}
 	}
 
-	if err := trust(lines, pic.Bounds()); err != nil {
-		return nil, err
+	angle := orient(pic)
+
+	for _, mode := range modes() {
+		found, err := rescale(pic, angle, mode)
+		if err != nil {
+			continue
+		}
+
+		broken := trust(found, pic.Bounds())
+		if broken != nil {
+			if failure == nil {
+				failure = broken
+			}
+
+			continue
+		}
+
+		view := pic
+		if angle != 0 {
+			view = rotate(pic, angle)
+		}
+
+		boxed := paint(view, marks(found, rules))
+
+		if angle != 0 {
+			boxed = rotate(boxed, -angle)
+		}
+
+		return render(boxed)
 	}
 
-	return paint(pic, marks(lines, rules))
+	if failure != nil {
+		return nil, failure
+	}
+
+	return render(paint(pic, marks(lines, rules)))
 }
 
-func retry(pic image.Image) ([]line, error) {
-	raw, err := magnify(pic, OCR_SCALE)
+func modes() []string {
+	return []string{OCR_BLOCK, OCR_FALLBACK}
+}
+
+func thin(lines []line) bool {
+	count := 0
+	total := 0
+
+	for _, l := range lines {
+		for _, w := range l.words {
+			count += 1
+			total += w.frame.Dy()
+		}
+	}
+
+	if count == 0 {
+		return false
+	}
+
+	return total/count < OCR_THIN
+}
+
+func rescale(pic image.Image, angle int, mode string) ([]line, error) {
+	view := pic
+	if angle != 0 {
+		view = rotate(pic, angle)
+	}
+
+	raw, err := magnify(view, OCR_SCALE)
 	if err != nil {
 		return nil, err
 	}
 
-	return recognize(raw, OCR_FALLBACK, OCR_SCALE)
+	return recognize(raw, mode, OCR_SCALE)
+}
+
+func orient(pic image.Image) int {
+	raw, err := render(pic)
+	if err != nil {
+		return 0
+	}
+
+	ctx, stop := context.WithTimeout(context.Background(), OCR_TIMEOUT)
+	defer stop()
+
+	cmd := exec.CommandContext(ctx, OCR_BIN, "stdin", "stdout", "--psm", OCR_ORIENT)
+	cmd.Stdin = bytes.NewReader(raw)
+
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+
+	return rotation(out)
+}
+
+func rotation(out []byte) int {
+	for _, row := range strings.Split(string(out), NEWLINE) {
+		if !strings.HasPrefix(row, "Rotate: ") {
+			continue
+		}
+
+		value, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(row, "Rotate: ")))
+		if err != nil {
+			return 0
+		}
+
+		return value
+	}
+
+	return 0
 }
 
 func magnify(pic image.Image, factor int) ([]byte, error) {
@@ -1091,6 +1188,9 @@ func extra() []rule {
 	return []rule{
 		{kind: "email", expr: regexp.MustCompile(`[A-Za-z0-9._%+\-]+[ ]*[@0ODQ][ ]*[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)},
 		{kind: "name", expr: regexp.MustCompile(`[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+(?:\s+(?:d[aeo]s?|e)\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+|\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+)+`), check: naming},
+		{kind: "cpf", expr: regexp.MustCompile(`\b\d{3}[. ]?\d{3}[. ]?\d{3}[- ]?\d{2}\b`)},
+		{kind: "cpf", expr: regexp.MustCompile(`\b\d{11}\b`)},
+		{kind: "cnpj", expr: regexp.MustCompile(`\b\d{2}[. ]?\d{3}[. ]?\d{3}[/ ]?\d{4}[- ]?\d{2}\b`)},
 	}
 }
 
@@ -1221,7 +1321,7 @@ func runs(words []word, hits []bool) []image.Rectangle {
 	return out
 }
 
-func paint(pic image.Image, boxes []image.Rectangle) ([]byte, error) {
+func paint(pic image.Image, boxes []image.Rectangle) image.Image {
 	bound := pic.Bounds()
 	canvas := image.NewRGBA(bound)
 	draw.Draw(canvas, bound, pic, bound.Min, draw.Src)
@@ -1230,9 +1330,62 @@ func paint(pic image.Image, boxes []image.Rectangle) ([]byte, error) {
 		draw.Draw(canvas, box.Inset(-BLOT_PAD), image.NewUniform(color.Black), image.Point{}, draw.Src)
 	}
 
+	return canvas
+}
+
+func rotate(pic image.Image, angle int) image.Image {
+	source := image.NewRGBA(pic.Bounds())
+	draw.Draw(source, pic.Bounds(), pic, pic.Bounds().Min, draw.Src)
+
+	bound := source.Bounds()
+	width := bound.Dx()
+	height := bound.Dy()
+
+	turn := angle % 360
+	if turn < 0 {
+		turn += 360
+	}
+
+	switch turn {
+	case 90:
+		canvas := image.NewRGBA(image.Rect(0, 0, height, width))
+
+		for y := 0; y < height; y++ {
+			for x := 0; x < width; x++ {
+				canvas.SetRGBA(height-1-y, x, source.RGBAAt(bound.Min.X+x, bound.Min.Y+y))
+			}
+		}
+
+		return canvas
+	case 180:
+		canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+
+		for y := 0; y < height; y++ {
+			for x := 0; x < width; x++ {
+				canvas.SetRGBA(width-1-x, height-1-y, source.RGBAAt(bound.Min.X+x, bound.Min.Y+y))
+			}
+		}
+
+		return canvas
+	case 270:
+		canvas := image.NewRGBA(image.Rect(0, 0, height, width))
+
+		for y := 0; y < height; y++ {
+			for x := 0; x < width; x++ {
+				canvas.SetRGBA(y, width-1-x, source.RGBAAt(bound.Min.X+x, bound.Min.Y+y))
+			}
+		}
+
+		return canvas
+	}
+
+	return source
+}
+
+func render(pic image.Image) ([]byte, error) {
 	buf := &bytes.Buffer{}
 
-	if err := png.Encode(buf, canvas); err != nil {
+	if err := png.Encode(buf, pic); err != nil {
 		return nil, fmt.Errorf("imagem png: %w", err)
 	}
 

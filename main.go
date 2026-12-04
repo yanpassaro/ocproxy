@@ -783,14 +783,17 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 
 		broken := trust(found, canvas.Bounds())
 		if broken != nil {
-			if failure == nil {
-				failure = broken
-			}
-
 			continue
 		}
 
 		return paintView(canvas, turn, found, rules)
+	}
+
+	canvas, found, turn, err := view(invert(pic), OCR_BLOCK, 0)
+	if err == nil {
+		if trust(found, canvas.Bounds()) == nil {
+			return paintView(expand(pic, OCR_SCALE), turn, found, rules)
+		}
 	}
 
 	if failure != nil {
@@ -992,6 +995,20 @@ func shrink(pic image.Image, factor int) image.Image {
 			}
 
 			canvas.SetRGBA(x, y, color.RGBA{R: uint8(red / area), G: uint8(green / area), B: uint8(blue / area), A: uint8(alpha / area)})
+		}
+	}
+
+	return canvas
+}
+
+func invert(pic image.Image) image.Image {
+	bound := pic.Bounds()
+	canvas := image.NewRGBA(bound)
+
+	for y := bound.Min.Y; y < bound.Max.Y; y++ {
+		for x := bound.Min.X; x < bound.Max.X; x++ {
+			r, g, b, a := pic.At(x, y).RGBA()
+			canvas.SetRGBA(x, y, color.RGBA{R: uint8(255 - r>>8), G: uint8(255 - g>>8), B: uint8(255 - b>>8), A: uint8(a >> 8)})
 		}
 	}
 

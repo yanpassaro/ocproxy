@@ -984,44 +984,19 @@ func label(text string, known []string) bool {
 }
 
 func terms() []string {
-	return []string{"cpf", "cnpj", "rg", "pis", "cep", "nome", "email", "telefone", "celular", "fone", "cartao", "titular", "associado", "paciente", "cliente", "socio", "nascimento", "matricula", "endereco", "passaporte", "cnh", "agencia", "conta", "senha", "token", "chave"}
-}
-
-func plain(text string) string {
-	b := strings.Builder{}
-
-	for _, r := range strings.ToLower(text) {
-		r = fold(r)
-
-		if r < 'a' {
-			continue
-		}
-
-		if r > 'z' {
-			continue
-		}
-
-		b.WriteRune(r)
+	return []string{
+		"cpf", "cnpj", "rg", "pis", "cep",
+		"nome", "name", "email", "document", "documento",
+		"telefone", "telephone", "phone", "tel", "fone", "fixo", "landline",
+		"celular", "mobile", "cell", "cellphone",
+		"cartao", "card", "titular", "holder",
+		"associado", "member", "paciente", "patient", "cliente", "client", "customer",
+		"socio", "partner", "nascimento", "birth", "birthday", "dob",
+		"matricula", "registration", "enrollment",
+		"endereco", "address", "street", "city", "zip", "zipcode", "postal",
+		"passaporte", "passport", "cnh", "license",
+		"agencia", "agency", "branch", "conta", "account",
 	}
-
-	return b.String()
-}
-
-func fold(r rune) rune {
-	switch r {
-	case '0':
-		return 'o'
-	case '1':
-		return 'l'
-	case '3':
-		return 'e'
-	case '5':
-		return 's'
-	case '8':
-		return 'b'
-	}
-
-	return r
 }
 
 func similar(a string, b string) bool {
@@ -1068,6 +1043,43 @@ func distance(a string, b string) int {
 	return prev[len(y)]
 }
 
+func plain(text string) string {
+	b := strings.Builder{}
+
+	for _, r := range strings.ToLower(text) {
+		r = fold(r)
+
+		if r < 'a' {
+			continue
+		}
+
+		if r > 'z' {
+			continue
+		}
+
+		b.WriteRune(r)
+	}
+
+	return b.String()
+}
+
+func fold(r rune) rune {
+	switch r {
+	case '0':
+		return 'o'
+	case '1':
+		return 'l'
+	case '3':
+		return 'e'
+	case '5':
+		return 's'
+	case '8':
+		return 'b'
+	}
+
+	return r
+}
+
 func scan(text string, rules []rule) []span {
 	spans := append(gather(text, rules), gather(text, extra())...)
 	slices.SortFunc(spans, order)
@@ -1109,36 +1121,42 @@ func headers() []string {
 func marks(lines []line, rules []rule) []image.Rectangle {
 	text := joined(lines)
 	spans := scan(text, rules)
+	below := make([]bool, len(lines))
 	boxes := []image.Rectangle{}
 
-	for _, l := range lines {
+	for i, l := range lines {
+		if cut(l.words) == len(l.words) {
+			if i+1 < len(lines) {
+				below[i+1] = true
+			}
+		}
+	}
+
+	for i, l := range lines {
 		hits := make([]bool, len(l.words))
 
-		for i, w := range l.words {
-			hits[i] = hit(w, spans)
+		for j, w := range l.words {
+			hits[j] = hit(w, spans)
 		}
 
 		start := cut(l.words)
 		if start >= 0 {
-			for i := start; i < len(l.words); i++ {
-				hits[i] = true
+			for j := start; j < len(l.words); j++ {
+				hits[j] = true
+			}
+		}
+
+		if below[i] {
+			for j := range hits {
+				hits[j] = true
 			}
 		}
 
 		bound := bounds(l.words)
 		found := runs(l.words, hits)
 
-		for i, box := range found {
-			found[i] = image.Rect(box.Min.X, bound.Min.Y, box.Max.X, bound.Max.Y)
-		}
-
-		if start >= 0 {
-			if start < len(l.words) {
-				if len(found) != 0 {
-					index := len(found) - 1
-					found[index] = found[index].Union(bounds(l.words[start:]))
-				}
-			}
+		for j, box := range found {
+			found[j] = image.Rect(box.Min.X, bound.Min.Y, box.Max.X, bound.Max.Y)
 		}
 
 		boxes = append(boxes, found...)

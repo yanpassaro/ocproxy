@@ -600,6 +600,14 @@ func scrub(value any, rules []rule, secret []byte, v *vault, enabled bool, c *ca
 				continue
 			}
 
+			if text, ok := inner.(string); ok {
+				next, masked := maskfield(name, text, secret, v)
+				if masked {
+					item[name] = next
+					continue
+				}
+			}
+
 			next, err := scrub(inner, rules, secret, v, enabled, c)
 			if err != nil {
 				return nil, err
@@ -636,14 +644,114 @@ func scrub(value any, rules []rule, secret []byte, v *vault, enabled bool, c *ca
 	return value, nil
 }
 
+func maskfield(name string, text string, secret []byte, v *vault) (string, bool) {
+	kind, ok := field(name)
+	if !ok {
+		return text, false
+	}
+
+	if text == "" {
+		return text, true
+	}
+
+	if strings.HasPrefix(text, IMAGE_PREFIX) {
+		return text, false
+	}
+
+	if strings.HasPrefix(text, "«") {
+		return text, true
+	}
+
+	mask := stamp(kind, text, secret)
+	v.keep(mask, text)
+
+	return mask, true
+}
+
+func field(name string) (string, bool) {
+	for _, token := range strings.FieldsFunc(name, split) {
+		key := normalize(token)
+		if key == "" {
+			continue
+		}
+
+		for _, term := range fields() {
+			if key == term {
+				return term, true
+			}
+		}
+	}
+
+	return "", false
+}
+
+func split(r rune) bool {
+	switch r {
+	case '_', '-', '.', ' ':
+		return true
+	}
+
+	return false
+}
+
+func normalize(s string) string {
+	b := strings.Builder{}
+
+	for _, r := range strings.ToLower(s) {
+		if r < 'a' {
+			continue
+		}
+
+		if r > 'z' {
+			continue
+		}
+
+		b.WriteRune(r)
+	}
+
+	return b.String()
+}
+
+func fields() []string {
+	return []string{
+		"cpf", "cnpj", "rg", "cnh", "pis", "nis", "cns", "cep",
+		"email", "mail", "telefone", "phone", "tel", "celular", "mobile", "cell", "whatsapp",
+		"senha", "password", "passwd", "pwd", "pin", "otp",
+		"card", "cartao", "cvv", "cvc",
+		"token", "secret", "apikey", "credential",
+		"pix", "iban", "agencia", "agency", "conta", "account", "matricula",
+		"titular", "holder", "passaporte", "passport",
+		"endereco", "address", "street", "nascimento", "birth", "birthday",
+	}
+}
+
+func clean(text string) (string, error) {
+	raw, err := blob(text)
+	if err != nil {
+		return text, nil
+	}
+
+	pic, err := picture(raw)
+	if err != nil {
+		return text, nil
+	}
+
+	out, err := render(pic)
+	if err != nil {
+		return text, nil
+	}
+
+	return fmt.Sprintf("%s%s", PNG_PREFIX, base64.StdEncoding.EncodeToString(out)), nil
+}
+
 func shield(text string, rules []rule, secret []byte, v *vault, enabled bool, c *cache) (string, error) {
 	if strings.HasPrefix(text, IMAGE_PREFIX) {
 		if !enabled {
-			return text, nil
+			return clean(text)
 		}
 
 		if len(text) < IMAGE_MIN_BYTES {
-			return text, nil
+			return clean(text)
 		}
 
 		return censored(text, rules, c)
@@ -1174,8 +1282,28 @@ func expand(pic image.Image, factor int) image.Image {
 	low := bound.Min
 	high := image.Pt(bound.Max.X-1, bound.Max.Y-1)
 
-	width := bound.Dx() * factor
-	height := bound.Dy() * factor
+	sw := bound.Dx()
+	sh := bound.Dy()
+	width := sw * factor
+	height := sh * factor
+
+	tmp := image.NewRGBA(image.Rect(0, 0, width, sh))
+
+	for y := 0; y < sh; y++ {
+		for x := 0; x < width; x++ {
+			ux := (float64(x)+0.5)/float64(factor) - 0.5
+			ix := int(math.Floor(ux))
+			fx := ux - float64(ix)
+
+			c0 := sample(source, low, high, ix-1, y)
+			c1 := sample(source, low, high, ix, y)
+			c2 := sample(source, low, high, ix+1, y)
+			c3 := sample(source, low, high, ix+2, y)
+
+			tmp.SetRGBA(x, y, cubic(c0, c1, c2, c3, fx))
+		}
+	}
+
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
 
 	for y := 0; y < height; y++ {
@@ -1184,20 +1312,57 @@ func expand(pic image.Image, factor int) image.Image {
 		fy := uy - float64(iy)
 
 		for x := 0; x < width; x++ {
-			ux := (float64(x)+0.5)/float64(factor) - 0.5
-			ix := int(math.Floor(ux))
-			fx := ux - float64(ix)
+			c0 := vrow(tmp, x, iy-1, sh)
+			c1 := vrow(tmp, x, iy, sh)
+			c2 := vrow(tmp, x, iy+1, sh)
+			c3 := vrow(tmp, x, iy+2, sh)
 
-			c00 := sample(source, low, high, ix, iy)
-			c10 := sample(source, low, high, ix+1, iy)
-			c01 := sample(source, low, high, ix, iy+1)
-			c11 := sample(source, low, high, ix+1, iy+1)
-
-			canvas.SetRGBA(x, y, mix(c00, c10, c01, c11, fx, fy))
+			canvas.SetRGBA(x, y, cubic(c0, c1, c2, c3, fy))
 		}
 	}
 
 	return canvas
+}
+
+func vrow(pic *image.RGBA, x int, y int, h int) color.RGBA {
+	if y < 0 {
+		y = 0
+	}
+
+	if y >= h {
+		y = h - 1
+	}
+
+	return pic.RGBAAt(x, y)
+}
+
+func cubic(c0 color.RGBA, c1 color.RGBA, c2 color.RGBA, c3 color.RGBA, t float64) color.RGBA {
+	t2 := t * t
+	t3 := t2 * t
+
+	w0 := -0.5*t + t2 - 0.5*t3
+	w1 := 1 - 2.5*t2 + 1.5*t3
+	w2 := 0.5*t + 1.5*t2 - 1.5*t3
+	w3 := -0.5*t2 + 0.5*t3
+
+	return color.RGBA{
+		R: clip(w0*float64(c0.R) + w1*float64(c1.R) + w2*float64(c2.R) + w3*float64(c3.R)),
+		G: clip(w0*float64(c0.G) + w1*float64(c1.G) + w2*float64(c2.G) + w3*float64(c3.G)),
+		B: clip(w0*float64(c0.B) + w1*float64(c1.B) + w2*float64(c2.B) + w3*float64(c3.B)),
+		A: 255,
+	}
+}
+
+func clip(v float64) uint8 {
+	if v < 0 {
+		return 0
+	}
+
+	if v > 255 {
+		return 255
+	}
+
+	return uint8(v + 0.5)
 }
 
 func sample(src *image.RGBA, low image.Point, high image.Point, x int, y int) color.RGBA {
@@ -1380,6 +1545,10 @@ func leaked(out []byte) bool {
 				}
 
 				if s.kind == "cnpj" {
+					return true
+				}
+
+				if s.kind == "pix" {
 					return true
 				}
 			}
@@ -1574,7 +1743,7 @@ func label(text string, known []string) bool {
 
 func terms() []string {
 	return []string{
-		"cpf", "cnpj", "rg", "pis", "cep",
+		"cpf", "cnpj", "rg", "pis", "cep", "pix",
 		"nome", "name", "email", "document", "documento",
 		"telefone", "telephone", "phone", "tel", "fone", "fixo", "landline",
 		"celular", "mobile", "cell", "cellphone",
@@ -1688,6 +1857,7 @@ func numbers() []rule {
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{2}\b`)},
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{11}\b`)},
 		{kind: "cnpj", expr: regexp.MustCompile(`\b\d{2}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{4}[^0-9]{0,2}\d{2}\b`)},
+		{kind: "pix", expr: regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)},
 	}
 }
 

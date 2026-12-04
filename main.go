@@ -763,10 +763,10 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 
 		angle := orient(pic)
 
-		found, err := rescale(pic, angle, OCR_BLOCK)
+		canvas, found, turn, err := view(pic, OCR_BLOCK, angle)
 		if err == nil {
 			if size(found) >= size(lines)/2 {
-				return paintView(pic, angle, found, rules)
+				return paintView(canvas, turn, found, rules)
 			}
 		}
 
@@ -776,12 +776,12 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 	angle := orient(pic)
 
 	for _, mode := range modes() {
-		found, err := rescale(pic, angle, mode)
+		canvas, found, turn, err := view(pic, mode, angle)
 		if err != nil {
 			continue
 		}
 
-		broken := trust(found, pic.Bounds())
+		broken := trust(found, canvas.Bounds())
 		if broken != nil {
 			if failure == nil {
 				failure = broken
@@ -790,7 +790,7 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 			continue
 		}
 
-		return paintView(pic, angle, found, rules)
+		return paintView(canvas, turn, found, rules)
 	}
 
 	if failure != nil {
@@ -804,19 +804,60 @@ func modes() []string {
 	return []string{OCR_BLOCK, OCR_FALLBACK}
 }
 
-func paintView(pic image.Image, angle int, lines []line, rules []rule) ([]byte, error) {
-	view := pic
-	if angle != 0 {
-		view = rotate(pic, angle)
-	}
-
-	boxed := paint(view, marks(lines, rules))
+func paintView(canvas image.Image, angle int, lines []line, rules []rule) ([]byte, error) {
+	boxed := paint(canvas, marks(lines, rules))
+	boxed = shrink(boxed, OCR_SCALE)
 
 	if angle != 0 {
 		boxed = rotate(boxed, -angle)
 	}
 
 	return render(boxed)
+}
+
+func view(pic image.Image, mode string, angle int) (image.Image, []line, int, error) {
+	canvas, found, err := zoom(pic, 0, mode)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	if angle == 0 {
+		return canvas, found, 0, nil
+	}
+
+	base := mean(found)
+	if base >= OCR_SCORE {
+		return canvas, found, 0, nil
+	}
+
+	shot, text, err := zoom(pic, angle, mode)
+	if err != nil {
+		return canvas, found, 0, nil
+	}
+
+	if mean(text) <= base {
+		return canvas, found, 0, nil
+	}
+
+	return shot, text, angle, nil
+}
+
+func mean(lines []line) float64 {
+	count := 0
+	total := 0.0
+
+	for _, l := range lines {
+		for _, w := range l.words {
+			count += 1
+			total += w.score
+		}
+	}
+
+	if count == 0 {
+		return 0
+	}
+
+	return total / float64(count)
 }
 
 func size(lines []line) int {
@@ -847,18 +888,25 @@ func thin(lines []line) bool {
 	return total/count < OCR_THIN
 }
 
-func rescale(pic image.Image, angle int, mode string) ([]line, error) {
+func zoom(pic image.Image, angle int, mode string) (image.Image, []line, error) {
 	view := pic
 	if angle != 0 {
 		view = rotate(pic, angle)
 	}
 
-	raw, err := magnify(view, OCR_SCALE)
+	canvas := expand(view, OCR_SCALE)
+
+	raw, err := render(canvas)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return recognize(raw, mode, OCR_SCALE)
+	lines, err := recognize(raw, mode, 1)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return canvas, lines, nil
 }
 
 func orient(pic image.Image) int {
@@ -898,7 +946,7 @@ func rotation(out []byte) int {
 	return 0
 }
 
-func magnify(pic image.Image, factor int) ([]byte, error) {
+func expand(pic image.Image, factor int) image.Image {
 	bound := pic.Bounds()
 	source := image.NewRGBA(bound)
 	draw.Draw(source, bound, pic, bound.Min, draw.Src)
@@ -913,13 +961,41 @@ func magnify(pic image.Image, factor int) ([]byte, error) {
 		}
 	}
 
-	buf := &bytes.Buffer{}
+	return canvas
+}
 
-	if err := png.Encode(buf, canvas); err != nil {
-		return nil, fmt.Errorf("imagem png: %w", err)
+func shrink(pic image.Image, factor int) image.Image {
+	bound := pic.Bounds()
+	source := image.NewRGBA(bound)
+	draw.Draw(source, bound, pic, bound.Min, draw.Src)
+
+	width := bound.Dx() / factor
+	height := bound.Dy() / factor
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+	area := factor * factor
+
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			red := 0
+			green := 0
+			blue := 0
+			alpha := 0
+
+			for dy := 0; dy < factor; dy++ {
+				for dx := 0; dx < factor; dx++ {
+					c := source.RGBAAt(bound.Min.X+x*factor+dx, bound.Min.Y+y*factor+dy)
+					red += int(c.R)
+					green += int(c.G)
+					blue += int(c.B)
+					alpha += int(c.A)
+				}
+			}
+
+			canvas.SetRGBA(x, y, color.RGBA{R: uint8(red / area), G: uint8(green / area), B: uint8(blue / area), A: uint8(alpha / area)})
+		}
 	}
 
-	return buf.Bytes(), nil
+	return canvas
 }
 
 func picture(raw []byte) (image.Image, error) {

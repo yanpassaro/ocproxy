@@ -947,7 +947,16 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 				continue
 			}
 
-			return paintView(canvas, turn, found, rules, scale)
+			out, err := paintView(canvas, turn, found, rules, scale)
+			if err != nil {
+				continue
+			}
+
+			if leaked(out) {
+				continue
+			}
+
+			return out, nil
 		}
 	}
 
@@ -958,7 +967,39 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 		}
 
 		if trust(found, canvas.Bounds()) == nil {
-			return paintView(expand(pic, scale), turn, found, rules, scale)
+		out, err := paintView(expand(pic, scale), turn, found, rules, scale)
+		if err != nil {
+			continue
+		}
+
+		if leaked(out) {
+			continue
+		}
+
+		return out, nil
+		}
+	}
+
+	if len(zooms(pic)) > 1 {
+		for _, deg := range deskew() {
+			spinned := spin(pic, deg)
+			canvas, found, turn, err := view(spinned, OCR_BLOCK, 0, 1)
+			if err != nil {
+				continue
+			}
+
+			if trust(found, canvas.Bounds()) == nil {
+				out, err := paintView(spinned, turn, found, rules, 1)
+				if err != nil {
+					continue
+				}
+
+				if leaked(out) {
+					continue
+				}
+
+				return out, nil
+			}
 		}
 	}
 
@@ -1313,6 +1354,39 @@ func spin(pic image.Image, deg float64) image.Image {
 
 func deskew() []float64 {
 	return []float64{-45, -30, -15, -10, 10, 15, 30, 45}
+}
+
+func leaked(out []byte) bool {
+	pic, err := picture(out)
+	if err != nil {
+		return true
+	}
+
+	for _, scale := range []int{2, 3} {
+		raw, err := render(expand(pic, scale))
+		if err != nil {
+			return true
+		}
+
+		for _, mode := range modes() {
+			lines, err := recognize(raw, mode, 1)
+			if err != nil {
+				continue
+			}
+
+			for _, s := range scanText(joined(lines), nil) {
+				if s.kind == "cpf" {
+					return true
+				}
+
+				if s.kind == "cnpj" {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
 }
 
 func picture(raw []byte) (image.Image, error) {

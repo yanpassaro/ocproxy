@@ -1840,6 +1840,7 @@ func fold(r rune) rune {
 
 func scan(text string, rules []rule) []span {
 	spans := append(gather(text, rules), gather(text, extra())...)
+	spans = append(spans, pix(text)...)
 	slices.SortFunc(spans, order)
 
 	return resolve(spans)
@@ -1847,6 +1848,7 @@ func scan(text string, rules []rule) []span {
 
 func scanText(text string, rules []rule) []span {
 	spans := append(gather(text, rules), gather(text, numbers())...)
+	spans = append(spans, pix(text)...)
 	slices.SortFunc(spans, order)
 
 	return resolve(spans)
@@ -1857,8 +1859,44 @@ func numbers() []rule {
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{2}\b`)},
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{11}\b`)},
 		{kind: "cnpj", expr: regexp.MustCompile(`\b\d{2}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{4}[^0-9]{0,2}\d{2}\b`)},
-		{kind: "pix", expr: regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)},
 	}
+}
+
+func pix(text string) []span {
+	out := []span{}
+	expr := regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+
+	for _, idx := range expr.FindAllStringIndex(text, -1) {
+		if near(text, idx[0], idx[1]) {
+			out = append(out, span{start: idx[0], end: idx[1], kind: "pix"})
+		}
+	}
+
+	return out
+}
+
+func near(text string, start int, end int) bool {
+	const WINDOW = 40
+
+	low := start - WINDOW
+	if low < 0 {
+		low = 0
+	}
+
+	high := end + WINDOW
+	if high > len(text) {
+		high = len(text)
+	}
+
+	value := strings.ToLower(text[low:high])
+
+	for _, term := range []string{"pix", "chave", "e2e", "evp"} {
+		if strings.Contains(value, term) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func extra() []rule {

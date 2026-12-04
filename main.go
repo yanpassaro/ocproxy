@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -21,12 +24,14 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -37,6 +42,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -55,11 +61,11 @@ const (
 	SECRET_BYTES   = 32
 	MASK_TAIL      = 40
 	PII_FIELD      = "prompt_cache_key"
+	PII_DB_FILE    = "ocproxy.db"
 	STREAM_TYPE    = "text/event-stream"
 	JSON_TYPE      = "application/json"
 	DONE_MARKER    = "[DONE]"
 	CHUNK_SIZE     = 1 << 14
-	VAULT_LIMIT    = 4096
 )
 
 const (
@@ -74,6 +80,8 @@ const (
 	OCR_BLOCK       = "6"
 	OCR_ORIENT      = "0"
 	OCR_SCALE       = 2
+	OCR_ZOOM        = 3
+	OCR_BIG         = 2000000
 	OCR_THIN        = 12
 	OCR_TIMEOUT     = 20 * time.Second
 	OCR_SCORE       = 60.0
@@ -156,6 +164,108 @@ type rule struct {
 type vault struct {
 	mu    sync.Mutex
 	items map[string]string
+	store *store
+}
+
+type store struct {
+	db   *sql.DB
+	aead cipher.AEAD
+}
+
+func keyring() (cipher.AEAD, []byte, error) {
+	raw := strings.TrimSpace(os.Getenv("PII_KEY"))
+	if raw == "" {
+		return nil, nil, fmt.Errorf("PII_KEY ausente: defina a chave AES-256 em base64")
+	}
+
+	key, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("PII_KEY invalida: %w", err)
+	}
+
+	if len(key) != SECRET_BYTES {
+		return nil, nil, fmt.Errorf("PII_KEY deve ter %d bytes (tem %d)", SECRET_BYTES, len(key))
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("PII_KEY: %w", err)
+	}
+
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, nil, fmt.Errorf("PII_KEY: %w", err)
+	}
+
+	h := sha256.New()
+	h.Write([]byte("ocproxy-mask"))
+	h.Write(key)
+
+	return aead, h.Sum(nil), nil
+}
+
+func dbfile() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return PII_DB_FILE
+	}
+
+	dir := filepath.Join(home, ".local", "share", "mcp", "ocproxy")
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Printf("WARN: pii db dir: %s", err.Error())
+	}
+
+	return filepath.Join(dir, PII_DB_FILE)
+}
+
+func connect(path string, aead cipher.AEAD) (*store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("pii db: %w", err)
+	}
+
+	db.SetMaxOpenConns(1)
+
+	prep := []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA busy_timeout=5000",
+		"CREATE TABLE IF NOT EXISTS vault(mask TEXT PRIMARY KEY, blob BLOB NOT NULL, ts INTEGER NOT NULL)",
+		"CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY, blob BLOB NOT NULL, ts INTEGER NOT NULL)",
+	}
+
+	for _, q := range prep {
+		if _, err := db.Exec(q); err != nil {
+			return nil, fmt.Errorf("pii db: %w", err)
+		}
+	}
+
+	return &store{db: db, aead: aead}, nil
+}
+
+func (s *store) seal(plain string) ([]byte, error) {
+	nonce := make([]byte, s.aead.NonceSize())
+
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+
+	return s.aead.Seal(nonce, nonce, []byte(plain), nil), nil
+}
+
+func (s *store) open(blob []byte) (string, error) {
+	size := s.aead.NonceSize()
+
+	if len(blob) < size {
+		return "", fmt.Errorf("blob cifrado curto")
+	}
+
+	plain, err := s.aead.Open(nil, blob[:size], blob[size:], nil)
+	if err != nil {
+		return "", err
+	}
+
+	return string(plain), nil
 }
 
 type rewriter struct {
@@ -203,21 +313,34 @@ func new() (*ocproxy, error) {
 		return nil, fmt.Errorf("ZEN_URL invalida (%q): esquema ausente", raw)
 	}
 
-	secret := make([]byte, SECRET_BYTES)
-
-	_, err = rand.Read(secret)
+	aead, secret, err := keyring()
 	if err != nil {
-		return nil, fmt.Errorf("chave PII: %w", err)
+		return nil, err
+	}
+
+	path := os.Getenv("PII_DB")
+	if path == "" {
+		path = dbfile()
+	}
+
+	st, err := connect(path, aead)
+	if err != nil {
+		return nil, err
+	}
+
+	vault := &vault{items: map[string]string{}, store: st}
+	if err := vault.load(); err != nil {
+		return nil, err
 	}
 
 	z := &ocproxy{
 		url:    upstream,
 		secret: secret,
-		vault:  &vault{items: map[string]string{}},
+		vault:  vault,
 		max:    integer("MAX_BODY_SIZE", 1<<26),
 		wait:   seconds("UPSTREAM_TIMEOUT", UPSTREAM_TIMEOUT),
 		image:  boolean("PII_IMAGE", true),
-		cache:  &cache{items: map[string]string{}},
+		cache:  &cache{items: map[string]string{}, store: st},
 	}
 
 	rules, err := patterns()
@@ -526,7 +649,7 @@ func shield(text string, rules []rule, secret []byte, v *vault, enabled bool, c 
 		return censored(text, rules, c)
 	}
 
-	spans := gather(text, rules)
+	spans := scanText(text, rules)
 
 	if len(spans) == 0 {
 		return text, nil
@@ -640,28 +763,65 @@ type cache struct {
 	mu    sync.Mutex
 	items map[string]string
 	order []string
+	store *store
 }
 
 func (c *cache) get(key string) (string, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	value, ok := c.items[key]
+	c.mu.Unlock()
 
-	return value, ok
+	if ok {
+		return value, true
+	}
+
+	if c.store == nil {
+		return "", false
+	}
+
+	blob := []byte{}
+
+	if err := c.store.db.QueryRow("SELECT blob FROM cache WHERE key = ?", key).Scan(&blob); err != nil {
+		return "", false
+	}
+
+	value, err := c.store.open(blob)
+	if err != nil {
+		return "", false
+	}
+
+	c.remember(key, value)
+
+	return value, true
 }
 
 func (c *cache) put(key string, value string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.remember(key, value)
 
-	if _, ok := c.items[key]; ok {
-		c.items[key] = value
+	if c.store == nil {
 		return
 	}
 
+	blob, err := c.store.seal(value)
+	if err != nil {
+		log.Printf("WARN: cache seal: %s", err.Error())
+		return
+	}
+
+	if _, err := c.store.db.Exec("INSERT OR REPLACE INTO cache(key, blob, ts) VALUES(?, ?, ?)", key, blob, time.Now().Unix()); err != nil {
+		log.Printf("WARN: cache persist: %s", err.Error())
+	}
+}
+
+func (c *cache) remember(key string, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, ok := c.items[key]; !ok {
+		c.order = append(c.order, key)
+	}
+
 	c.items[key] = value
-	c.order = append(c.order, key)
 
 	if len(c.order) <= IMAGE_CACHE {
 		return
@@ -763,10 +923,10 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 
 		angle := orient(pic)
 
-		canvas, found, turn, err := view(pic, OCR_BLOCK, angle)
+		canvas, found, turn, err := view(pic, OCR_BLOCK, angle, OCR_SCALE)
 		if err == nil {
 			if size(found) >= size(lines)/2 {
-				return paintView(canvas, turn, found, rules)
+				return paintView(canvas, turn, found, rules, OCR_SCALE)
 			}
 		}
 
@@ -775,24 +935,44 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 
 	angle := orient(pic)
 
-	for _, mode := range modes() {
-		canvas, found, turn, err := view(pic, mode, angle)
+	for _, scale := range zooms(pic) {
+		for _, mode := range modes() {
+			canvas, found, turn, err := view(pic, mode, angle, scale)
+			if err != nil {
+				continue
+			}
+
+			broken := trust(found, canvas.Bounds())
+			if broken != nil {
+				continue
+			}
+
+			return paintView(canvas, turn, found, rules, scale)
+		}
+	}
+
+	for _, scale := range zooms(pic) {
+		canvas, found, turn, err := view(invert(pic), OCR_BLOCK, 0, scale)
 		if err != nil {
 			continue
 		}
 
-		broken := trust(found, canvas.Bounds())
-		if broken != nil {
-			continue
+		if trust(found, canvas.Bounds()) == nil {
+			return paintView(expand(pic, scale), turn, found, rules, scale)
 		}
-
-		return paintView(canvas, turn, found, rules)
 	}
 
-	canvas, found, turn, err := view(invert(pic), OCR_BLOCK, 0)
-	if err == nil {
-		if trust(found, canvas.Bounds()) == nil {
-			return paintView(expand(pic, OCR_SCALE), turn, found, rules)
+	if len(zooms(pic)) > 1 {
+		for _, deg := range deskew() {
+			spinned := spin(pic, deg)
+			canvas, found, turn, err := view(spinned, OCR_BLOCK, 0, OCR_SCALE)
+			if err != nil {
+				continue
+			}
+
+			if trust(found, canvas.Bounds()) == nil {
+				return paintView(expand(spinned, OCR_SCALE), turn, found, rules, OCR_SCALE)
+			}
 		}
 	}
 
@@ -807,9 +987,19 @@ func modes() []string {
 	return []string{OCR_BLOCK, OCR_FALLBACK}
 }
 
-func paintView(canvas image.Image, angle int, lines []line, rules []rule) ([]byte, error) {
+func zooms(pic image.Image) []int {
+	bound := pic.Bounds()
+
+	if bound.Dx()*bound.Dy() > OCR_BIG {
+		return []int{OCR_SCALE}
+	}
+
+	return []int{OCR_SCALE, OCR_ZOOM}
+}
+
+func paintView(canvas image.Image, angle int, lines []line, rules []rule, scale int) ([]byte, error) {
 	boxed := paint(canvas, marks(lines, rules))
-	boxed = shrink(boxed, OCR_SCALE)
+	boxed = shrink(boxed, scale)
 
 	if angle != 0 {
 		boxed = rotate(boxed, -angle)
@@ -818,8 +1008,8 @@ func paintView(canvas image.Image, angle int, lines []line, rules []rule) ([]byt
 	return render(boxed)
 }
 
-func view(pic image.Image, mode string, angle int) (image.Image, []line, int, error) {
-	canvas, found, err := zoom(pic, 0, mode)
+func view(pic image.Image, mode string, angle int, scale int) (image.Image, []line, int, error) {
+	canvas, found, err := zoom(pic, 0, mode, scale)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -833,7 +1023,7 @@ func view(pic image.Image, mode string, angle int) (image.Image, []line, int, er
 		return canvas, found, 0, nil
 	}
 
-	shot, text, err := zoom(pic, angle, mode)
+	shot, text, err := zoom(pic, angle, mode, scale)
 	if err != nil {
 		return canvas, found, 0, nil
 	}
@@ -891,13 +1081,13 @@ func thin(lines []line) bool {
 	return total/count < OCR_THIN
 }
 
-func zoom(pic image.Image, angle int, mode string) (image.Image, []line, error) {
+func zoom(pic image.Image, angle int, mode string, scale int) (image.Image, []line, error) {
 	view := pic
 	if angle != 0 {
 		view = rotate(pic, angle)
 	}
 
-	canvas := expand(view, OCR_SCALE)
+	canvas := expand(view, scale)
 
 	raw, err := render(canvas)
 	if err != nil {
@@ -954,17 +1144,69 @@ func expand(pic image.Image, factor int) image.Image {
 	source := image.NewRGBA(bound)
 	draw.Draw(source, bound, pic, bound.Min, draw.Src)
 
+	low := bound.Min
+	high := image.Pt(bound.Max.X-1, bound.Max.Y-1)
+
 	width := bound.Dx() * factor
 	height := bound.Dy() * factor
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
 
 	for y := 0; y < height; y++ {
+		uy := (float64(y)+0.5)/float64(factor) - 0.5
+		iy := int(math.Floor(uy))
+		fy := uy - float64(iy)
+
 		for x := 0; x < width; x++ {
-			canvas.SetRGBA(x, y, source.RGBAAt(bound.Min.X+x/factor, bound.Min.Y+y/factor))
+			ux := (float64(x)+0.5)/float64(factor) - 0.5
+			ix := int(math.Floor(ux))
+			fx := ux - float64(ix)
+
+			c00 := sample(source, low, high, ix, iy)
+			c10 := sample(source, low, high, ix+1, iy)
+			c01 := sample(source, low, high, ix, iy+1)
+			c11 := sample(source, low, high, ix+1, iy+1)
+
+			canvas.SetRGBA(x, y, mix(c00, c10, c01, c11, fx, fy))
 		}
 	}
 
 	return canvas
+}
+
+func sample(src *image.RGBA, low image.Point, high image.Point, x int, y int) color.RGBA {
+	if x < low.X {
+		x = low.X
+	}
+
+	if x > high.X {
+		x = high.X
+	}
+
+	if y < low.Y {
+		y = low.Y
+	}
+
+	if y > high.Y {
+		y = high.Y
+	}
+
+	return src.RGBAAt(x, y)
+}
+
+func mix(c00 color.RGBA, c10 color.RGBA, c01 color.RGBA, c11 color.RGBA, fx float64, fy float64) color.RGBA {
+	top := lerp(c00, c10, fx)
+	bottom := lerp(c01, c11, fx)
+
+	return lerp(top, bottom, fy)
+}
+
+func lerp(a color.RGBA, b color.RGBA, t float64) color.RGBA {
+	return color.RGBA{
+		R: uint8(float64(a.R)*(1-t) + float64(b.R)*t),
+		G: uint8(float64(a.G)*(1-t) + float64(b.G)*t),
+		B: uint8(float64(a.B)*(1-t) + float64(b.B)*t),
+		A: 255,
+	}
 }
 
 func shrink(pic image.Image, factor int) image.Image {
@@ -1013,6 +1255,78 @@ func invert(pic image.Image) image.Image {
 	}
 
 	return canvas
+}
+
+func spin(pic image.Image, deg float64) image.Image {
+	bound := pic.Bounds()
+	source := image.NewRGBA(bound)
+	draw.Draw(source, bound, pic, bound.Min, draw.Src)
+
+	low := bound.Min
+	high := image.Pt(bound.Max.X-1, bound.Max.Y-1)
+
+	rad := deg * math.Pi / 180
+	cos := math.Cos(rad)
+	sin := math.Sin(rad)
+
+	sw := float64(bound.Dx())
+	sh := float64(bound.Dy())
+	ow := int(math.Abs(sw*cos)+math.Abs(sh*sin)) + 1
+	oh := int(math.Abs(sw*sin)+math.Abs(sh*cos)) + 1
+
+	canvas := image.NewRGBA(image.Rect(0, 0, ow, oh))
+	for i := range canvas.Pix {
+		canvas.Pix[i] = 255
+	}
+
+	cx := sw / 2
+	cy := sh / 2
+	ox := float64(ow) / 2
+	oy := float64(oh) / 2
+
+	for y := 0; y < oh; y++ {
+		for x := 0; x < ow; x++ {
+			dx := float64(x) - ox
+			dy := float64(y) - oy
+
+			sx := cos*dx + sin*dy + cx
+			sy := -sin*dx + cos*dy + cy
+
+			if sx < -1 {
+				continue
+			}
+
+			if sy < -1 {
+				continue
+			}
+
+			if sx > sw {
+				continue
+			}
+
+			if sy > sh {
+				continue
+			}
+
+			ix := int(math.Floor(sx))
+			iy := int(math.Floor(sy))
+			fx := sx - float64(ix)
+			fy := sy - float64(iy)
+
+			c00 := sample(source, low, high, ix, iy)
+			c10 := sample(source, low, high, ix+1, iy)
+			c01 := sample(source, low, high, ix, iy+1)
+			c11 := sample(source, low, high, ix+1, iy+1)
+
+			canvas.SetRGBA(x, y, mix(c00, c10, c01, c11, fx, fy))
+		}
+	}
+
+	return canvas
+}
+
+func deskew() []float64 {
+	return []float64{-45, -30, -15, -10, 10, 15, 30, 45}
 }
 
 func picture(raw []byte) (image.Image, error) {
@@ -1302,14 +1616,28 @@ func scan(text string, rules []rule) []span {
 	return resolve(spans)
 }
 
-func extra() []rule {
+func scanText(text string, rules []rule) []span {
+	spans := append(gather(text, rules), gather(text, numbers())...)
+	slices.SortFunc(spans, order)
+
+	return resolve(spans)
+}
+
+func numbers() []rule {
 	return []rule{
-		{kind: "email", expr: regexp.MustCompile(`[A-Za-z0-9._%+\-]+[ ]*[@0ODQ][ ]*[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)},
-		{kind: "name", expr: regexp.MustCompile(`[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+(?:\s+(?:d[aeo]s?|e)\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+|\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+)+`), check: naming},
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{3}[. ]?\d{3}[. ]?\d{3}[- ]?\d{2}\b`)},
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{11}\b`)},
 		{kind: "cnpj", expr: regexp.MustCompile(`\b\d{2}[. ]?\d{3}[. ]?\d{3}[/ ]?\d{4}[- ]?\d{2}\b`)},
 	}
+}
+
+func extra() []rule {
+	out := []rule{
+		{kind: "email", expr: regexp.MustCompile(`[A-Za-z0-9._%+\-]+[ ]*[@0ODQ][ ]*[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)},
+		{kind: "name", expr: regexp.MustCompile(`[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+(?:\s+(?:d[aeo]s?|e)\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+|\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+)+`), check: naming},
+	}
+
+	return append(out, numbers()...)
 }
 
 func naming(value string) bool {
@@ -2111,15 +2439,59 @@ func number(value any) int {
 	return 0
 }
 
+func (v *vault) load() error {
+	if v.store == nil {
+		return nil
+	}
+
+	rows, err := v.store.db.Query("SELECT mask, blob FROM vault")
+	if err != nil {
+		return fmt.Errorf("vault load: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		mask := ""
+		blob := []byte{}
+
+		if err := rows.Scan(&mask, &blob); err != nil {
+			return fmt.Errorf("vault load: %w", err)
+		}
+
+		value, err := v.store.open(blob)
+		if err != nil {
+			continue
+		}
+
+		v.items[mask] = value
+	}
+
+	return rows.Err()
+}
+
 func (v *vault) keep(mask string, value string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if len(v.items) >= VAULT_LIMIT {
+	if _, ok := v.items[mask]; ok {
 		return
 	}
 
 	v.items[mask] = value
+
+	if v.store == nil {
+		return
+	}
+
+	blob, err := v.store.seal(value)
+	if err != nil {
+		log.Printf("WARN: vault seal: %s", err.Error())
+		return
+	}
+
+	if _, err := v.store.db.Exec("INSERT OR IGNORE INTO vault(mask, blob, ts) VALUES(?, ?, ?)", mask, blob, time.Now().Unix()); err != nil {
+		log.Printf("WARN: vault persist: %s", err.Error())
+	}
 }
 
 func (v *vault) replacer() *strings.Replacer {

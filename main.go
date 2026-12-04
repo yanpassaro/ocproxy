@@ -962,20 +962,6 @@ func censor(raw []byte, rules []rule) ([]byte, error) {
 		}
 	}
 
-	if len(zooms(pic)) > 1 {
-		for _, deg := range deskew() {
-			spinned := spin(pic, deg)
-			canvas, found, turn, err := view(spinned, OCR_BLOCK, 0, OCR_SCALE)
-			if err != nil {
-				continue
-			}
-
-			if trust(found, canvas.Bounds()) == nil {
-				return paintView(expand(spinned, OCR_SCALE), turn, found, rules, OCR_SCALE)
-			}
-		}
-	}
-
 	if failure != nil {
 		return nil, failure
 	}
@@ -1625,9 +1611,9 @@ func scanText(text string, rules []rule) []span {
 
 func numbers() []rule {
 	return []rule{
-		{kind: "cpf", expr: regexp.MustCompile(`\b\d{3}[. ]?\d{3}[. ]?\d{3}[- ]?\d{2}\b`)},
+		{kind: "cpf", expr: regexp.MustCompile(`\b\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{2}\b`)},
 		{kind: "cpf", expr: regexp.MustCompile(`\b\d{11}\b`)},
-		{kind: "cnpj", expr: regexp.MustCompile(`\b\d{2}[. ]?\d{3}[. ]?\d{3}[/ ]?\d{4}[- ]?\d{2}\b`)},
+		{kind: "cnpj", expr: regexp.MustCompile(`\b\d{2}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{3}[^0-9]{0,2}\d{4}[^0-9]{0,2}\d{2}\b`)},
 	}
 }
 

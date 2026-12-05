@@ -2,8 +2,9 @@ version: '3'
 
 tasks:
   default:
+    cmd: task dev
+
+  dev:
     desc: Roda o proxy
     cmds:
       - go run main.go
-    env: 
-      PII_IMAGE: false

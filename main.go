@@ -1913,7 +1913,7 @@ func scan(text string, rules []rule) []span {
 }
 
 func scanText(text string, rules []rule) []span {
-	spans := append(gather(text, rules), gather(text, numbers())...)
+	spans := append(gather(text, rules), gather(text, loose())...)
 	spans = append(spans, pix(text)...)
 	slices.SortFunc(spans, order)
 
@@ -1967,8 +1967,15 @@ func near(text string, start int, end int) bool {
 
 func extra() []rule {
 	out := []rule{
-		{kind: "email", expr: regexp.MustCompile(`[A-Za-z0-9._%+\-]+[ ]*[@0ODQ][ ]*[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)},
 		{kind: "name", expr: regexp.MustCompile(`[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+(?:\s+(?:d[aeo]s?|e)\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+|\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][a-záàâãéêíóôõúç]+)+`), check: naming},
+	}
+
+	return append(out, loose()...)
+}
+
+func loose() []rule {
+	out := []rule{
+		{kind: "email", expr: regexp.MustCompile(`[A-Za-z0-9._%+\-]+[ ]*[@0ODQ][ ]*[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)},
 	}
 
 	return append(out, numbers()...)

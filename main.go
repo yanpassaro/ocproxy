@@ -798,14 +798,29 @@ func clean(text string) (string, error) {
 func shield(text string, rules []rule, secret []byte, v *vault, enabled bool, c *cache) (string, error) {
 	if strings.HasPrefix(text, IMAGE_PREFIX) {
 		if !enabled {
-			return clean(text)
+			link, err := clean(text)
+			if err != nil {
+				return "", deny(err)
+			}
+
+			return link, nil
 		}
 
 		if len(text) < IMAGE_MIN_BYTES {
-			return clean(text)
+			link, err := clean(text)
+			if err != nil {
+				return "", deny(err)
+			}
+
+			return link, nil
 		}
 
-		return censored(text, rules, c)
+		link, err := censored(text, rules, c)
+		if err != nil {
+			return "", deny(err)
+		}
+
+		return link, nil
 	}
 
 	spans := scanText(text, rules)
@@ -2169,21 +2184,37 @@ func censoredBlock(item map[string]any, rules []rule, enabled bool, c *cache) (b
 
 	src, ok := item["source"].(map[string]any)
 	if !ok {
-		return true, nil
+		if !enabled {
+			return true, nil
+		}
+
+		return true, deny(errors.New("imagem sem origem"))
 	}
 
 	flavor, ok := src["type"].(string)
 	if !ok {
-		return true, nil
+		if !enabled {
+			return true, nil
+		}
+
+		return true, deny(errors.New("imagem sem formato"))
 	}
 
 	if flavor != "base64" {
-		return true, nil
+		if !enabled {
+			return true, nil
+		}
+
+		return true, deny(fmt.Errorf("imagem %s nao inspecionavel", flavor))
 	}
 
 	value, ok := src["data"].(string)
 	if !ok {
-		return true, nil
+		if !enabled {
+			return true, nil
+		}
+
+		return true, deny(errors.New("imagem sem dados"))
 	}
 
 	uri := fmt.Sprintf("%s%s", PNG_PREFIX, value)
@@ -2191,7 +2222,16 @@ func censoredBlock(item map[string]any, rules []rule, enabled bool, c *cache) (b
 	if !enabled {
 		link, err := clean(uri)
 		if err != nil {
-			return true, err
+			return true, deny(err)
+		}
+
+		return true, attach(src, link)
+	}
+
+	if len(uri) < IMAGE_MIN_BYTES {
+		link, err := clean(uri)
+		if err != nil {
+			return true, deny(err)
 		}
 
 		return true, attach(src, link)
@@ -2199,10 +2239,20 @@ func censoredBlock(item map[string]any, rules []rule, enabled bool, c *cache) (b
 
 	link, err := censored(uri, rules, c)
 	if err != nil {
-		return true, err
+		return true, deny(err)
 	}
 
 	return true, attach(src, link)
+}
+
+func deny(err error) error {
+	refused := &refusal{}
+
+	if errors.As(err, &refused) {
+		return err
+	}
+
+	return &refusal{reason: err.Error()}
 }
 
 func attach(src map[string]any, link string) error {

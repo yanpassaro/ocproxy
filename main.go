@@ -66,6 +66,13 @@ const (
 	JSON_TYPE      = "application/json"
 	DONE_MARKER    = "[DONE]"
 	CHUNK_SIZE     = 1 << 14
+	ANTHROPIC_PATH = "/v1/messages"
+	EVENT_MARKER   = "event:"
+	BLOCK_DELTA    = "content_block_delta"
+	BLOCK_STOP     = "content_block_stop"
+	MSG_STOP       = "message_stop"
+	TEXT_DELTA     = "text_delta"
+	JSON_DELTA     = "input_json_delta"
 )
 
 const (
@@ -144,6 +151,9 @@ type usage struct {
 
 type payload struct {
 	Usage    usage `json:"usage"`
+	Message  struct {
+		Usage usage `json:"usage"`
+	} `json:"message"`
 	Response struct {
 		Usage usage `json:"usage"`
 	} `json:"response"`
@@ -269,16 +279,19 @@ func (s *store) open(blob []byte) (string, error) {
 }
 
 type rewriter struct {
-	inner io.ReadCloser
-	vault *vault
-	args  map[int]*strings.Builder
-	text  strings.Builder
-	repl  *strings.Replacer
-	carry []byte
-	out   []byte
-	in    []byte
-	err   error
-	done  bool
+	inner  io.ReadCloser
+	vault  *vault
+	args   map[int]*strings.Builder
+	text   strings.Builder
+	repl   *strings.Replacer
+	carry  []byte
+	out    []byte
+	in     []byte
+	err    error
+	done   bool
+	events bool
+	name   string
+	index  int
 }
 
 type stream struct {
@@ -311,6 +324,11 @@ func new() (*ocproxy, error) {
 
 	if upstream.Scheme == "" {
 		return nil, fmt.Errorf("ZEN_URL invalida (%q): esquema ausente", raw)
+	}
+
+	anthropic, err := parseURL("ANTHROPIC_URL")
+	if err != nil {
+		return nil, err
 	}
 
 	aead, secret, err := keyring()
@@ -353,7 +371,7 @@ func new() (*ocproxy, error) {
 	z.proxy = &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
 			strip(req.Out.Header)
-			req.SetURL(upstream)
+			req.SetURL(target(upstream, anthropic, req.In.URL.Path))
 			req.SetXForwarded()
 		},
 		FlushInterval: -1,
@@ -381,6 +399,36 @@ func new() (*ocproxy, error) {
 	}
 
 	return z, nil
+}
+
+func target(upstream *url.URL, anthropic *url.URL, path string) *url.URL {
+	if anthropic == nil {
+		return upstream
+	}
+
+	if strings.HasPrefix(path, ANTHROPIC_PATH) {
+		return anthropic
+	}
+
+	return upstream
+}
+
+func parseURL(name string) (*url.URL, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil, nil
+	}
+
+	link, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s invalida (%q): %w", name, raw, err)
+	}
+
+	if link.Scheme == "" {
+		return nil, fmt.Errorf("%s invalida (%q): esquema ausente", name, raw)
+	}
+
+	return link, nil
 }
 
 func strip(header http.Header) {
@@ -515,6 +563,7 @@ func patterns() ([]rule, error) {
 		{kind: "aws", expr: `\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b`},
 		{kind: "github", expr: `\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})`},
 		{kind: "gitlab", expr: `\bgl(?:pat|rt|dt|cbt|ptt|soat|imt|ffct|oas|agent)-[A-Za-z0-9_.\-]{20,}`},
+		{kind: "ocid", expr: `\bocid1\.[a-z0-9]+\.oc[0-9]+\.[a-z0-9-]*\.[a-z0-9]+\b`},
 		{kind: "cpf", expr: `\b\d{3}[.\s-]?\d{3}[.\s-]?\d{3}[.\s-]?\d{2}\b`, check: cpf},
 		{kind: "cpf", expr: `\b\d{11}\b`, check: cpf},
 		{kind: "cnpj", expr: `\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b`, check: cnpj},
@@ -2419,11 +2468,31 @@ func tokens(line []byte) (usage, bool) {
 		return p.Usage, true
 	}
 
+	if p.Message.Usage != (usage{}) {
+		return p.Message.Usage, true
+	}
+
 	if p.Response.Usage != (usage{}) {
 		return p.Response.Usage, true
 	}
 
 	return usage{}, false
+}
+
+func merge(old *usage, next usage) *usage {
+	if old == nil {
+		return &next
+	}
+
+	if next.PromptTokens == 0 {
+		next.PromptTokens = old.PromptTokens
+	}
+
+	if next.InputTokens == 0 {
+		next.InputTokens = old.InputTokens
+	}
+
+	return &next
 }
 
 func in(item *usage) string {
@@ -2490,7 +2559,7 @@ func (u *stream) scan(chunk []byte) {
 func (u *stream) parse(line []byte) {
 	if bytes.Contains(line, []byte(USAGE_MARKER)) {
 		if value, ok := tokens(line); ok {
-			u.state.usage = &value
+			u.state.usage = merge(u.state.usage, value)
 		}
 	}
 }
@@ -2867,6 +2936,11 @@ func (w *rewriter) scan(chunk []byte) {
 func (w *rewriter) line(raw []byte) {
 	text := strings.TrimSpace(string(raw))
 
+	if strings.HasPrefix(text, EVENT_MARKER) {
+		w.name = strings.TrimSpace(strings.TrimPrefix(text, EVENT_MARKER))
+		return
+	}
+
 	if !strings.HasPrefix(text, DATA_MARKER) {
 		w.write(string(raw))
 		return
@@ -2875,6 +2949,7 @@ func (w *rewriter) line(raw []byte) {
 	payload := strings.TrimSpace(strings.TrimPrefix(text, DATA_MARKER))
 	if payload == DONE_MARKER {
 		w.flush()
+		w.head()
 		w.write(string(raw))
 		return
 	}
@@ -2885,19 +2960,21 @@ func (w *rewriter) line(raw []byte) {
 func (w *rewriter) patch(payload string, raw string) {
 	value, err := decode([]byte(payload))
 	if err != nil {
+		w.head()
 		w.write(raw)
 		return
 	}
 
 	body, ok := value.(map[string]any)
 	if !ok {
+		w.head()
 		w.write(raw)
 		return
 	}
 
 	list, ok := body["choices"].([]any)
 	if !ok {
-		w.write(raw)
+		w.event(body, raw)
 		return
 	}
 
@@ -2937,11 +3014,99 @@ func (w *rewriter) patch(payload string, raw string) {
 
 	out, err := encode(body)
 	if err != nil {
+		w.head()
 		w.write(raw)
 		return
 	}
 
+	w.head()
 	w.write(fmt.Sprintf("%s %s", DATA_MARKER, out))
+}
+
+func (w *rewriter) event(body map[string]any, raw string) {
+	kind, ok := body["type"].(string)
+	if !ok {
+		w.head()
+		w.write(raw)
+		return
+	}
+
+	w.events = true
+
+	switch kind {
+	case BLOCK_DELTA:
+		w.delta(body)
+
+		out, err := encode(body)
+		if err != nil {
+			w.head()
+			w.write(raw)
+			return
+		}
+
+		w.head()
+		w.write(fmt.Sprintf("%s %s", DATA_MARKER, out))
+	case BLOCK_STOP:
+		w.index = number(body["index"])
+		w.flush()
+		w.head()
+		w.write(raw)
+	case MSG_STOP:
+		w.flush()
+		w.head()
+		w.write(raw)
+	default:
+		w.head()
+		w.write(raw)
+	}
+}
+
+func (w *rewriter) delta(body map[string]any) {
+	w.index = number(body["index"])
+
+	inner, ok := body["delta"].(map[string]any)
+	if !ok {
+		return
+	}
+
+	kind, ok := inner["type"].(string)
+	if !ok {
+		return
+	}
+
+	switch kind {
+	case TEXT_DELTA:
+		text, ok := inner["text"].(string)
+		if !ok {
+			return
+		}
+
+		inner["text"] = w.open(text)
+	case JSON_DELTA:
+		text, ok := inner["partial_json"].(string)
+		if !ok {
+			return
+		}
+
+		w.keep(body["index"], text)
+		inner["partial_json"] = ""
+	}
+}
+
+func (w *rewriter) head() {
+	if w.name == "" {
+		return
+	}
+
+	w.write(fmt.Sprintf("%s %s", EVENT_MARKER, w.name))
+	w.name = ""
+}
+
+func (w *rewriter) spill(index int, kind string, name string, value string) {
+	chunk := fmt.Sprintf(`{"type":%s,"index":%d,"delta":{"type":%s,%s:%s}}`, quote(BLOCK_DELTA), index, quote(kind), quote(name), quote(value))
+
+	w.write(fmt.Sprintf("%s %s", EVENT_MARKER, BLOCK_DELTA))
+	w.write(fmt.Sprintf("%s %s", DATA_MARKER, chunk))
 }
 
 func (w *rewriter) collect(items []any) {
@@ -3032,8 +3197,14 @@ func (w *rewriter) flush() {
 		w.text.Reset()
 
 		if value != "" {
-			chunk := fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%s},"finish_reason":null}]}`, quote(value))
-			w.write(fmt.Sprintf("%s %s", DATA_MARKER, chunk))
+			if w.events {
+				w.spill(w.index, TEXT_DELTA, "text", value)
+			}
+
+			if !w.events {
+				chunk := fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%s},"finish_reason":null}]}`, quote(value))
+				w.write(fmt.Sprintf("%s %s", DATA_MARKER, chunk))
+			}
 		}
 	}
 
@@ -3051,6 +3222,12 @@ func (w *rewriter) flush() {
 
 	for _, slot := range slots {
 		text := w.replace(w.args[slot].String())
+
+		if w.events {
+			w.spill(slot, JSON_DELTA, "partial_json", text)
+			continue
+		}
+
 		chunk := fmt.Sprintf(`{"choices":[{"index":%d,"delta":{"tool_calls":[{"index":%d,"function":{"arguments":%s}}]},"finish_reason":null}]}`, slot, slot, quote(text))
 
 		w.write(fmt.Sprintf("%s %s", DATA_MARKER, chunk))

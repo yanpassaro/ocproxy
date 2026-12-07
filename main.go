@@ -561,6 +561,8 @@ func patterns() ([]rule, error) {
 		{kind: "sentry", expr: `https://[0-9a-f]{16,}@[A-Za-z0-9.\-]*ingest\.sentry\.io/\d+`},
 		{kind: "aws", expr: `(?i)aws_?(?:secret_?access_?key|access_?key_?id|session_?token)\s*[=:]\s*["']?[A-Za-z0-9/+=]{16,}`},
 		{kind: "aws", expr: `\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b`},
+		{kind: "arn", expr: `\barn:aws(?:-[a-z]+)*:[a-z0-9-]+:[a-z0-9-]*:[a-z0-9-]*:[^\s"'<>]+`},
+		{kind: "order", expr: `\b\d{3}-\d{7}-\d{7}\b`},
 		{kind: "github", expr: `\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})`},
 		{kind: "gitlab", expr: `\bgl(?:pat|rt|dt|cbt|ptt|soat|imt|ffct|oas|agent)-[A-Za-z0-9_.\-]{20,}`},
 		{kind: "ocid", expr: `\bocid1\.[a-z0-9]+\.oc[0-9]+\.[a-z0-9-]*\.[a-z0-9]+\b`},
